@@ -94,7 +94,7 @@ public final class WorkspaceRepo {
     @discardableResult
     public func createNote(title: String = "未命名笔记", contentMd: String = "") -> NoteItem {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let id = UUID().uuidString
+        let id = UUID().uuidString.lowercased()
         _ = try? db.conn.execute(
             "INSERT INTO notes(id, title, content_md, created_at, updated_at, deleted) VALUES(?, ?, ?, ?, ?, 0)",
             params: [.text(id), .text(title), .text(contentMd), .int(now), .int(now)]
@@ -155,7 +155,7 @@ public final class WorkspaceRepo {
     }
 
     public func saveNoteImage(sha256: String?, mime: String = "image/png", width: Int, height: Int, data: Data) -> String {
-        let id = UUID().uuidString
+        let id = UUID().uuidString.lowercased()
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         _ = try? db.conn.execute(
             "INSERT INTO note_images(id, sha256, mime, w, h, data, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
