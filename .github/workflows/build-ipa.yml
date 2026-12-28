@@ -1,0 +1,304 @@
+name: Build & Test Mud iPad IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选 Release 标签（例如 v0.1.0）；留空则更新滚动 latest 预发布'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: '是否自动创建/更新 GitHub Release 并附带无签名 .ipa'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Test & Build Unsigned IPA
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode, SDKs, and iPad simulators
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          echo "=== Available iPad Simulators ==="
+          xcrun simctl list devices available | grep -i ipad || true
+
+      - name: Install XcodeGen and generate Mud.xcodeproj
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate
+          test -d Mud.xcodeproj
+
+      - name: Detect available iPad simulator and run XCTest
+        run: |
+          SIM_UDID="$(python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+
+          def runtime_version(runtime_key: str):
+              m = re.search(r"iOS-(\d+)-(\d+)(?:-(\d+))?", runtime_key)
+              if not m:
+                  return None
+              return tuple(int(g or 0) for g in m.groups())
+
+          candidates = []
+          for runtime_key, devices in data.get("devices", {}).items():
+              ver = runtime_version(runtime_key)
+              if ver is None or ver[0] < 17:
+                  continue
+              for d in devices:
+                  if not d.get("isAvailable", True):
+                      continue
+                  name = d.get("name", "")
+                  udid = d.get("udid", "")
+                  if "ipad" in name.lower() and udid:
+                      candidates.append((ver, name, udid, runtime_key))
+
+          if not candidates:
+              sys.exit(0)
+
+          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+          best = candidates[0]
+          print(f"Selected simulator: {best[1]} ({best[3]}) [{best[2]}]", file=sys.stderr)
+          print(best[2])
+          PY
+          )"
+
+          if [ -z "$SIM_UDID" ]; then
+            echo "No pre-created available iPad simulator found; attempting to create one..."
+            SIM_UDID="$(python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          runtimes = json.loads(subprocess.check_output(
+              ["xcrun", "simctl", "list", "runtimes", "-j"], text=True
+          )).get("runtimes", [])
+          devicetypes = json.loads(subprocess.check_output(
+              ["xcrun", "simctl", "list", "devicetypes", "-j"], text=True
+          )).get("devicetypes", [])
+
+          ios_runtimes = []
+          for rt in runtimes:
+              if not rt.get("isAvailable", False):
+                  continue
+              ident = rt.get("identifier", "")
+              m = re.search(r"iOS-(\d+)-(\d+)(?:-(\d+))?", ident)
+              if m and int(m.group(1)) >= 17:
+                  ios_runtimes.append((tuple(int(g or 0) for g in m.groups()), ident))
+          ios_runtimes.sort(reverse=True)
+
+          ipad_types = [
+              dt["identifier"] for dt in devicetypes
+              if "ipad" in dt.get("name", "").lower() and dt.get("identifier")
+          ]
+          if not ios_runtimes or not ipad_types:
+              print("ERROR: No iOS 17+ runtime or iPad device type available.", file=sys.stderr)
+              sys.exit(1)
+
+          udid = subprocess.check_output(
+              ["xcrun", "simctl", "create", "CI-iPad", ipad_types[0], ios_runtimes[0][1]],
+              text=True,
+          ).strip()
+          print(f"Created simulator: {udid}", file=sys.stderr)
+          print(udid)
+          PY
+          )"
+          fi
+
+          if [ -z "$SIM_UDID" ]; then
+            echo "Failed to resolve an available iPad simulator UDID."
+            exit 1
+          fi
+
+          echo "Running MudTests on simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project Mud.xcodeproj \
+            -scheme Mud \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath build/TestDerivedData \
+            ENABLE_TESTABILITY=YES \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build unsigned Release arm64 app
+        run: |
+          rm -rf build/DerivedData
+          xcodebuild build \
+            -project Mud.xcodeproj \
+            -scheme Mud \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Verify app bundle and package unsigned IPA
+        id: package
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/Mud.app"
+          EXEC_PATH="$APP_PATH/Mud"
+
+          test -d "$APP_PATH"
+          test -f "$EXEC_PATH"
+          test -f "$APP_PATH/Info.plist"
+
+          LIPO_OUT="$(lipo -info "$EXEC_PATH")"
+          echo "Binary architectures: $LIPO_OUT"
+          echo "$LIPO_OUT" | grep -qw "arm64"
+
+          rm -rf build/ipa dist
+          mkdir -p build/ipa/Payload dist
+          cp -R "$APP_PATH" build/ipa/Payload/Mud.app
+
+          # 确保移除任何残留签名或描述文件，适配万能签等重签工具
+          find build/ipa/Payload/Mud.app -name "_CodeSignature" -type d -exec rm -rf {} +
+          find build/ipa/Payload/Mud.app -name "embedded.mobileprovision" -type f -delete
+
+          (cd build/ipa && zip -qry ../../dist/Mud-iPad-unsigned.ipa Payload)
+
+          IPA_PATH="dist/Mud-iPad-unsigned.ipa"
+          test -f "$IPA_PATH"
+          unzip -l "$IPA_PATH" | head -n 25
+
+          IPA_SIZE="$(ls -lh "$IPA_PATH" | awk '{print $5}')"
+          IPA_SHA256="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          echo "IPA Size: $IPA_SIZE"
+          echo "IPA SHA-256: $IPA_SHA256"
+
+          {
+            echo "ipa_size=$IPA_SIZE"
+            echo "ipa_sha256=$IPA_SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mud-iPad-unsigned-ipa
+          path: dist/Mud-iPad-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with unsigned IPA
+        if: >-
+          github.event_name != 'pull_request' &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+          IPA_SIZE: ${{ steps.package.outputs.ipa_size }}
+          IPA_SHA256: ${{ steps.package.outputs.ipa_sha256 }}
+        run: |
+          set -euo pipefail
+          IPA_PATH="dist/Mud-iPad-unsigned.ipa"
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+
+          TRIMMED_INPUT_TAG="$(printf '%s' "${INPUT_RELEASE_TAG:-}" | xargs)"
+          IS_ROLLING="false"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            TITLE="Mud for iPad $TAG"
+            if echo "$TAG" | grep -qiE -- '-(alpha|beta|rc)'; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$TRIMMED_INPUT_TAG" ]; then
+            TAG="$TRIMMED_INPUT_TAG"
+            TITLE="Mud for iPad $TAG"
+            if [ "$TAG" = "latest" ] || echo "$TAG" | grep -qiE -- '-(alpha|beta|rc)'; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            if [ "$TAG" = "latest" ]; then
+              IS_ROLLING="true"
+            fi
+          else
+            TAG="latest"
+            TITLE="Mud for iPad (Latest Build)"
+            IS_PRERELEASE="true"
+            IS_ROLLING="true"
+          fi
+
+          NOTES="$(cat <<EOF
+          Mud for iPad 无签名构建产物（iPadOS 17.0+，arm64）。
+
+          - **文件**：\`Mud-iPad-unsigned.ipa\`
+          - **大小**：\`${IPA_SIZE}\`
+          - **SHA-256**：\`${IPA_SHA256}\`
+          - **提交**：\`${SHORT_SHA}\`
+
+          ### 安装说明
+          1. 使用 iPad Safari 直接下载下方附件 \`Mud-iPad-unsigned.ipa\`。
+          2. 导入万能签等重签工具，使用你的证书与描述文件签名并安装。
+          EOF
+          )"
+
+          if [ "$IS_ROLLING" = "true" ]; then
+            git tag -f "$TAG" "$COMMIT_SHA"
+            git push -f origin "refs/tags/$TAG"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA_PATH" --clobber
+            EDIT_ARGS=(--title "$TITLE" --notes "$NOTES")
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            gh release edit "$TAG" "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(--title "$TITLE" --notes "$NOTES" --target "$COMMIT_SHA")
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$IPA_PATH" "${CREATE_ARGS[@]}"
+          fi
