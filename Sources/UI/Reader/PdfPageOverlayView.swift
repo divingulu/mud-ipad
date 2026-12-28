@@ -53,10 +53,18 @@ public struct PageCoordinateMapper: Equatable {
     }
 
     public func viewPointToPdf(_ point: CGPoint) -> Point2D {
-        let flowY = Double(point.y) / Double(scale)
-        let pdfX = min(max(Double(point.x) / Double(scale) + visLeft, 0), flowLayout.pdfWidth)
+        // 手势开始后 UIKit 仍会送达页外采样；负流坐标不能落入 flowYToPdfY 的页底兜底。
+        let flowY = min(max(Double(point.y) / Double(scale), 0), flowLayout.flowHeight)
+        let pdfX = min(max(Double(point.x) / Double(scale), 0), visWidth) + visLeft
         let pdfY = min(max(flowLayout.flowYToPdfY(flowY), 0), flowLayout.pdfHeight)
         return Point2D(x: pdfX, y: pdfY)
+    }
+
+    func eraserPointToPdf(_ point: CGPoint) -> Point2D? {
+        guard point.x >= 0, point.x <= displayWidth,
+              point.y >= 0, point.y <= CGFloat(flowLayout.flowHeight) * scale,
+              !isInsideFoldGap(viewY: point.y) else { return nil }
+        return viewPointToPdf(point)
     }
 
     public func viewRectToPdf(_ rect: CGRect) -> RectPt {
@@ -952,24 +960,25 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func handleEraserGesture(_ gr: StylusDragGestureRecognizer, mapper: PageCoordinateMapper) {
-        let loc = gr.location(in: self)
-        switch gr.state {
-        case .began:
-            onEraseBegin?()
-            updateEraserCursor(at: loc, mapper: mapper)
-            for (pt, _) in gr.consumeBufferedSamples() {
-                onErasePoint?(mapper.viewPointToPdf(pt))
+        if gr.state == .began { onEraseBegin?() }
+        if gr.state == .began || gr.state == .changed || gr.state == .ended {
+            let samples = gr.consumeBufferedSamples()
+            for (pt, _) in samples {
+                if let pdf = mapper.eraserPointToPdf(pt) {
+                    onErasePoint?(pdf)
+                }
             }
-        case .changed:
-            updateEraserCursor(at: loc, mapper: mapper)
-            for (pt, _) in gr.consumeBufferedSamples() {
-                onErasePoint?(mapper.viewPointToPdf(pt))
+            if gr.state != .ended, let (loc, _) = samples.last {
+                if mapper.eraserPointToPdf(loc) != nil {
+                    updateEraserCursor(at: loc, mapper: mapper)
+                } else {
+                    eraserCursorLayer.path = nil
+                }
             }
-        case .ended, .cancelled, .failed:
+        }
+        if gr.state == .ended || gr.state == .cancelled || gr.state == .failed {
             clearLiveLayers()
             onEraseEnd?()
-        default:
-            break
         }
     }
 
