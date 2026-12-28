@@ -95,6 +95,7 @@ public struct ReaderScreen: View {
 
 private struct ReaderTopToolbar: View {
     @EnvironmentObject private var appState: AppState
+    @AppStorage(ReaderShortcut.storageKey) private var hidden = ReaderShortcut.defaultHidden
     @ObservedObject var viewModel: ReaderViewModel
     @Binding var showCropPopover: Bool
     let onRequestPageJump: () -> Void
@@ -272,39 +273,26 @@ private struct ReaderTopToolbar: View {
     }
 
     private var rightPanelAndGlobalGroup: some View {
-        HStack(spacing: 4) {
-            ForEach(ReaderRightPanel.allCases) { panel in
-                let active = viewModel.activeRightPanel == panel
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        viewModel.toggleRightPanel(panel)
+        let items = ReaderShortcut.allCases.filter { hidden & $0.rawValue == 0 }
+        return HStack(spacing: 4) {
+            ForEach(items) { item in
+                let active = item == .layout ? appState.settings.layoutBoxesVisible
+                    : (item.panel.map { viewModel.activeRightPanel == $0 } ?? false)
+                toolbarIconButton(systemName: item.icon, helpText: item.label, active: active) {
+                    switch item {
+                    case .dictionary: appState.openDictionary()
+                    case .board: appState.showWhiteboard = true
+                    case .layout: appState.updateSettings { $0.layoutBoxesVisible.toggle() }
+                    default:
+                        if let panel = item.panel {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                viewModel.toggleRightPanel(panel)
+                            }
+                        }
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: panel.systemImage)
-                            .font(.caption)
-                        Text(panel.label)
-                            .font(.caption.weight(active ? .semibold : .regular))
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(
-                        active ? appState.theme.accent.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
-                    .foregroundStyle(active ? appState.theme.accent : appState.theme.primaryText)
                 }
-                .buttonStyle(.plain)
             }
-
-            Divider().frame(height: 18)
-
-            toolbarIconButton(systemName: "character.book.closed", helpText: "查词", active: false) {
-                appState.openDictionary()
-            }
-            toolbarIconButton(systemName: "rectangle.3.group", helpText: "白板", active: false) {
-                appState.showWhiteboard = true
-            }
+            if !items.isEmpty { Divider().frame(height: 18) }
             toolbarIconButton(systemName: "gearshape", helpText: "设置", active: false) {
                 appState.showSettings = true
             }
@@ -329,6 +317,7 @@ private struct ReaderTopToolbar: View {
         }
         .buttonStyle(.plain)
         .help(helpText)
+        .accessibilityLabel(Text(helpText))
     }
 }
 

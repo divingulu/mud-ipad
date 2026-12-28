@@ -32,6 +32,7 @@ public struct SettingsView: View {
         NavigationStack {
             Form {
                 appearanceAndReaderSection
+                ReaderToolbarSettings()
                 annotationAndPencilSection
                 modelAndTranslationSection
                 offlineDictionarySection
