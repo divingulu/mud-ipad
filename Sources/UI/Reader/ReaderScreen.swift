@@ -55,6 +55,7 @@ public struct ReaderScreen: View {
             viewModel.jumpToPage(page)
         }
         .onDisappear {
+            viewModel.cancelRecognition()
             viewModel.saveSessionNow()
         }
         .alert("跳转到指定页", isPresented: $showPageJumpAlert) {
@@ -335,7 +336,9 @@ private struct ReaderTopToolbar: View {
                     switch item {
                     case .dictionary: appState.openDictionary()
                     case .board: appState.showWhiteboard = true
-                    case .layout: appState.updateSettings { $0.layoutBoxesVisible.toggle() }
+                    case .layout:
+                        appState.updateSettings { $0.layoutBoxesVisible.toggle() }
+                        if appState.settings.layoutBoxesVisible { viewModel.recognizePageIfNeeded(viewModel.currentPage) }
                     default:
                         if let panel = item.panel {
                             withAnimation(.easeInOut(duration: 0.18)) {
@@ -527,8 +530,12 @@ private struct ReaderCanvasPane: View {
                                 textSelection: viewModel.textSelection,
                                 layoutBlocks: viewModel.layoutBlocksByPage[index] ?? [],
                                 references: viewModel.references(for: index),
-                                onTapPoint: { pt in
-                                    viewModel.handleTapOnPage(pageIndex: index, pdfPoint: pt)
+                                onTapPoint: { pt, doubleTap in
+                                    if doubleTap {
+                                        viewModel.selectLayoutBlock(page: index, at: pt)
+                                    } else {
+                                        viewModel.handleTapOnPage(pageIndex: index, pdfPoint: pt)
+                                    }
                                 },
                                 onDragRect: { rect in
                                     viewModel.handleDragRect(pageIndex: index, rectPt: rect)
@@ -639,6 +646,7 @@ private struct ReaderCanvasPane: View {
 // MARK: - Floating Context Bar (Selection / Crop / Selected Annot / Ink Options)
 
 private struct ReaderFloatingContextBar: View {
+    @State private var editingAnnot: StoredAnnot?
     @EnvironmentObject private var appState: AppState
     @ObservedObject var viewModel: ReaderViewModel
 
@@ -649,6 +657,9 @@ private struct ReaderFloatingContextBar: View {
             cropCaptureBar(capture)
         } else if let annot = viewModel.selectedAnnot {
             selectedAnnotBar(annot)
+                .sheet(item: $editingAnnot) { original in
+                    AnnotationEditor(original: original, viewModel: viewModel)
+                }
         } else if viewModel.toolMode == .ink {
             inkOptionsBar
         } else if viewModel.toolMode == .square {
@@ -659,16 +670,23 @@ private struct ReaderFloatingContextBar: View {
     private func selectionBar(_ sel: TextSelectionResult) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                contextButton("高亮", icon: "highlighter") { viewModel.highlightCurrentSelection() }
-                contextButton("下划线", icon: "underline") { viewModel.underlineCurrentSelection() }
+                if sel.isLayoutBlock {
+                    contextButton("方框注释", icon: "square") { viewModel.markSelectedBlock() }
+                    contextButton("截取整框", icon: "viewfinder") { viewModel.captureSelectedBlock() }
+                }
+                if !sel.text.isEmpty {
+                    contextButton("高亮", icon: "highlighter") { viewModel.highlightCurrentSelection() }
+                    contextButton("下划线", icon: "underline") { viewModel.underlineCurrentSelection() }
+                    contextButton("波浪线", icon: "waveform") { viewModel.underlineCurrentSelection(wavy: true) }
+                    contextButton("复制", icon: "doc.on.doc") { viewModel.copyCurrentSelection() }
+                    contextButton("加入目录", icon: "list.bullet.indent") { viewModel.addSelectionToOutline() }
+                    contextButton("查词", icon: "character.book.closed") { viewModel.lookupCurrentSelection() }
+                    contextButton("翻译", icon: "globe") { viewModel.sendSelectionToTranslation() }
+                    contextButton("对话", icon: "bubble.left.and.bubble.right") { viewModel.sendSelectionToChat() }
+                    contextButton("摘录笔记", icon: "note.text") { viewModel.sendSelectionToNotes() }
+                }
                 contextButton("折叠", icon: "rectangle.compress.vertical") { viewModel.foldCurrentSelection() }
                 contextButton("插空", icon: "rectangle.split.1x2") { viewModel.insertBlankGapUnderSelection() }
-                Divider().frame(height: 18)
-                contextButton("查词", icon: "character.book.closed") { viewModel.lookupCurrentSelection() }
-                contextButton("翻译", icon: "globe") { viewModel.sendSelectionToTranslation() }
-                contextButton("对话", icon: "bubble.left.and.bubble.right") { viewModel.sendSelectionToChat() }
-                contextButton("摘录笔记", icon: "note.text") { viewModel.sendSelectionToNotes() }
-                contextButton("复制", icon: "doc.on.doc") { viewModel.copyCurrentSelection() }
                 Divider().frame(height: 18)
                 Button {
                     viewModel.textSelection = nil
@@ -720,6 +738,13 @@ private struct ReaderFloatingContextBar: View {
     }
 
     private func selectedAnnotBar(_ annot: StoredAnnot) -> some View {
+        ViewThatFits(in: .horizontal) {
+            annotationActions(annot)
+            ScrollView(.horizontal, showsIndicators: false) { annotationActions(annot) }
+        }
+    }
+
+    private func annotationActions(_ annot: StoredAnnot) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 ForEach(viewModel.annotColors) { preset in
@@ -738,7 +763,8 @@ private struct ReaderFloatingContextBar: View {
                 }
             }
 
-            if !annot.isInk {
+            if annot.canEditContents {
+                contextButton("编辑", icon: "pencil") { editingAnnot = annot }
                 Divider().frame(height: 18)
                 annotTypeChip("高亮", type: "Highlight", current: annot.type)
                 annotTypeChip("下划线", type: "Underline", current: annot.type)

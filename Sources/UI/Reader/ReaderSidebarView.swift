@@ -82,6 +82,7 @@ private struct SidebarOutlinePane: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var viewModel: ReaderViewModel
 
+    @State private var editing: OutlineEdit?
     @State private var showAddNodeAlert: Bool = false
     @State private var newNodeTitle: String = ""
     @State private var showNewSetAlert: Bool = false
@@ -123,6 +124,9 @@ private struct SidebarOutlinePane: View {
             }
             Divider()
             outlineList
+        }
+        .sheet(item: $editing) { edit in
+            OutlineEditor(edit: edit, viewModel: viewModel)
         }
         .alert("添加当前页到目录", isPresented: $showAddNodeAlert) {
             TextField("章节标题", text: $newNodeTitle)
@@ -327,6 +331,16 @@ private struct SidebarOutlinePane: View {
                 viewModel.jumpToPage(row.node.page)
             } label: {
                 Label("跳至第 \(row.node.page + 1) 页", systemImage: "arrow.right.circle")
+            }
+            Button {
+                editing = OutlineEdit(node: row.node, setID: viewModel.activeOutlineSetId, addChild: false)
+            } label: {
+                Label("编辑标题和页码", systemImage: "pencil")
+            }
+            Button {
+                editing = OutlineEdit(node: row.node, setID: viewModel.activeOutlineSetId, addChild: true)
+            } label: {
+                Label("添加子目录", systemImage: "text.badge.plus")
             }
             if viewModel.isUsingCustomOutlineSet {
                 Button(role: .destructive) {

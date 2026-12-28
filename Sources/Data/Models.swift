@@ -250,6 +250,11 @@ public struct StoredAnnot: Identifiable, Hashable {
         self.createdAt = createdAt
     }
 
+    var canEditContents: Bool {
+        ["Highlight", "Underline", "Squiggly", "Square", "Text", "FreeText"].contains(type)
+            && !contents.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("mud-")
+    }
+
     public var isInk: Bool { type == "Ink" && contents.hasPrefix("mud-ink:") }
     public var isImageStamp: Bool { type == "Stamp" && contents.hasPrefix("mud-img:") }
     public var imageAssetId: String? {
@@ -353,6 +358,7 @@ public struct OutlineNode: Identifiable, Hashable {
     public var uri: String?
     public var open: Bool
     public var children: [OutlineNode]
+    var extraJSON: String? = nil
 
     public init(
         id: String = UUID().uuidString,

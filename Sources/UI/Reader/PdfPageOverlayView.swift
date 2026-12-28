@@ -108,7 +108,7 @@ public struct PdfPageOverlayView: View {
     public let layoutBlocks: [LayoutBlock]
     public let references: [PageReferenceItem]
 
-    public let onTapPoint: (Point2D) -> Void
+    public let onTapPoint: (Point2D, Bool) -> Void
     public let onDragRect: (RectPt) -> Void
     public let onInkStroke: ([InkPointPt]) -> Void
     public let onEraseBegin: () -> Void
@@ -138,7 +138,7 @@ public struct PdfPageOverlayView: View {
         textSelection: TextSelectionResult?,
         layoutBlocks: [LayoutBlock],
         references: [PageReferenceItem],
-        onTapPoint: @escaping (Point2D) -> Void,
+        onTapPoint: @escaping (Point2D, Bool) -> Void,
         onDragRect: @escaping (RectPt) -> Void,
         onInkStroke: @escaping ([InkPointPt]) -> Void,
         onEraseBegin: @escaping () -> Void,
@@ -417,6 +417,11 @@ public struct PdfPageOverlayView: View {
 
     private func drawTextSelection(in context: inout GraphicsContext, mapper: PageCoordinateMapper) {
         guard let sel = textSelection, sel.pageIndex == pageIndex else { return }
+        if sel.isLayoutBlock {
+            for rect in mapper.pdfRectToViewSlices(sel.boundingRect) {
+                context.stroke(Path(rect), with: .color(theme.accent), lineWidth: 2)
+            }
+        }
         for q in sel.quads {
             for rect in mapper.pdfRectToViewSlices(q.rect) {
                 context.fill(Path(rect), with: .color(theme.accent.opacity(0.28)))
@@ -700,7 +705,7 @@ private struct PageInteractionOverlay: UIViewRepresentable {
     let inkWidthPt: Double
     let activeColor: AnnotColorPreset
 
-    let onTapPoint: (Point2D) -> Void
+    let onTapPoint: (Point2D, Bool) -> Void
     let onDragRect: (RectPt) -> Void
     let onInkStroke: ([InkPointPt]) -> Void
     let onEraseBegin: () -> Void
@@ -736,7 +741,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     var inkWidthPt: Double = 2.0
     var activeColor: AnnotColorPreset = AnnotColorPreset(id: 1, name: "黄", rgb: [1, 0.92, 0.35], opacity: 0.63)
 
-    var onTapPoint: ((Point2D) -> Void)?
+    var onTapPoint: ((Point2D, Bool) -> Void)?
     var onDragRect: ((RectPt) -> Void)?
     var onInkStroke: (([InkPointPt]) -> Void)?
     var onEraseBegin: (() -> Void)?
@@ -748,6 +753,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     private let eraserCursorLayer = CAShapeLayer()
 
     private lazy var strokeRecognizer = StylusDragGestureRecognizer(target: self, action: #selector(handleStrokeGesture(_:)))
+    private lazy var doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleTapGesture(_:)))
     private lazy var tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTapGesture(_:)))
     private lazy var longPressSelectRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPressSelect(_:)))
 
@@ -780,6 +786,11 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
         tapRecognizer.delegate = self
         tapRecognizer.cancelsTouchesInView = false
         addGestureRecognizer(tapRecognizer)
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
+        doubleTap.cancelsTouchesInView = false
+        addGestureRecognizer(doubleTap)
+        tapRecognizer.require(toFail: doubleTap)
 
         longPressSelectRecognizer.minimumPressDuration = 0.28
         longPressSelectRecognizer.allowableMovement = 14
@@ -796,6 +807,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     func syncRecognizerConfig() {
         strokeRecognizer.toolMode = toolMode
         strokeRecognizer.stylusOnlyInk = stylusOnlyInk
+        doubleTap.isEnabled = toolMode == .browse
         longPressSelectRecognizer.isEnabled = (toolMode == .browse)
     }
 
@@ -857,7 +869,8 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleTapGesture(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended, let mapper else { return }
         let pt = gr.location(in: self)
-        onTapPoint?(mapper.viewPointToPdf(pt))
+        guard !mapper.isInsideFoldGap(viewY: pt.y) else { return }
+        onTapPoint?(mapper.viewPointToPdf(pt), gr === doubleTap)
     }
 
     @objc private func handleLongPressSelect(_ gr: UILongPressGestureRecognizer) {

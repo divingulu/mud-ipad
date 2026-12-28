@@ -114,7 +114,10 @@ public struct TextSelectionResult: Equatable {
     public let quads: [QuadPt]
     public let boundingRect: RectPt
 
-    public init(pageIndex: Int, text: String, quads: [QuadPt], boundingRect: RectPt) {
+    public let isLayoutBlock: Bool
+
+    public init(pageIndex: Int, text: String, quads: [QuadPt], boundingRect: RectPt, isLayoutBlock: Bool = false) {
+        self.isLayoutBlock = isLayoutBlock
         self.pageIndex = pageIndex
         self.text = text
         self.quads = quads
@@ -212,6 +215,7 @@ public final class ReaderViewModel: ObservableObject {
     private weak var appState: AppState?
     private var readerRepo: ReaderRepo?
     private var isLoaded: Bool = false
+    private var recognition: Task<Void, Never>?
     private var loadedLayoutPages: Set<Int> = []
     private var ocrTextCache: [Int: PageTextModel?] = [:]
 
@@ -263,6 +267,7 @@ public final class ReaderViewModel: ObservableObject {
     // MARK: - Document Loading & Session
 
     public func load(appState: AppState, initialPage: Int? = nil) {
+        cancelRecognition()
         self.appState = appState
         self.readerRepo = appState.readerRepo
         guard !isLoaded else {
@@ -330,6 +335,7 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func jumpToPage(_ page: Int) {
+        cancelRecognition()
         let clamped = clampPage(page)
         currentPage = clamped
         session.page = clamped
@@ -400,6 +406,7 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func setToolMode(_ mode: ReaderToolMode) {
+        cancelRecognition()
         toolMode = mode
         if mode != .browse {
             textSelection = nil
@@ -446,6 +453,82 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     // MARK: - Layout Cache & Page References
+
+    func cancelRecognition() {
+        recognition?.cancel()
+        recognition = nil
+    }
+
+    func selectLayoutBlock(page: Int, at point: Point2D) {
+        cancelRecognition()
+        selectedAnnot = nil
+        textSelection = nil
+        cropCapture = nil
+        ensureLayoutBlocksLoaded(for: page)
+        guard let blocks = layoutBlocksByPage[page], !blocks.isEmpty else {
+            recognizePageIfNeeded(page, selecting: point)
+            return
+        }
+        if let block = LayoutBlock.hit(blocks, at: point) {
+            textSelection = block.selection(page: page)
+        }
+    }
+
+    func recognizePageIfNeeded(_ page: Int, selecting point: Point2D? = nil) {
+        ensureLayoutBlocksLoaded(for: page)
+        guard layoutBlocksByPage[page]?.isEmpty != false,
+              let engine, let repo = readerRepo, (0..<engine.pageCount).contains(page) else { return }
+        cancelRecognition()
+        let sha = document.sha256
+        appState?.showToast("正在识别第 \(page + 1) 页版面")
+        recognition = Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                var lines = engine.extractPageTextModel(at: page).lines.map { PageLayout.Line(text: $0.text, rect: $0.bbox) }
+                if lines.isEmpty {
+                    let size = engine.pageSize(at: page)
+                    let scale = min(3, 2400 / max(size.width, size.height))
+                    guard scale >= 0.5, let image = engine.renderPage(at: page, scale: CGFloat(scale))?.cgImage else {
+                        self?.appState?.showToast("无法渲染此页进行识别")
+                        return
+                    }
+                    lines = try await PageLayout.recognize(image: image, size: size)
+                }
+                try Task.checkCancellation()
+                guard let self, self.engine === engine, self.readerRepo === repo else { return }
+                let blocks = PageLayout.blocks(lines)
+                guard !blocks.isEmpty else {
+                    self.appState?.showToast("本页未识别到文字块")
+                    return
+                }
+                let saved = try repo.cacheLocalLayout(blocks, sha256: sha, page: page)
+                let effective = saved.isEmpty ? blocks : saved
+                self.layoutBlocksByPage[page] = effective
+                self.ocrTextCache.removeValue(forKey: page)
+                if let point, let block = LayoutBlock.hit(effective, at: point) {
+                    self.textSelection = block.selection(page: page)
+                }
+                self.appState?.showToast("第 \(page + 1) 页识别到 \(effective.count) 个版面框")
+            } catch {
+                if !Task.isCancelled { self?.appState?.showToast("版面识别失败：\(error.localizedDescription)") }
+            }
+        }
+    }
+
+    func captureSelectedBlock() {
+        guard let selection = textSelection else { return }
+        captureCrop(pageIndex: selection.pageIndex, rectPt: selection.boundingRect)
+        if cropCapture != nil { textSelection = nil }
+    }
+
+    func markSelectedBlock() {
+        guard let selection = textSelection else { return }
+        let r = selection.boundingRect
+        _ = addAnnotation(pageIndex: selection.pageIndex, type: "Square",
+                          quads: [.fromRect(x0: r.x, y0: r.y, x1: r.right, y1: r.bottom)],
+                          contents: "", squareStyle: "stroke")
+        textSelection = nil
+    }
 
     public func ensureLayoutBlocksLoaded(for pageIndex: Int) {
         guard pageIndex >= 0, pageIndex < max(1, pageCount) else { return }
@@ -633,6 +716,15 @@ public final class ReaderViewModel: ObservableObject {
         eraseSessionDidMutate = false
     }
 
+    func editAnnotation(_ original: StoredAnnot, text: String) -> Bool {
+        guard selectedAnnot == original, original.sha256 == document.sha256,
+              let repo = readerRepo, let updated = try? repo.editContents(of: original, to: text) else { return false }
+        pushUndoSnapshot()
+        replaceAnnotInMemory(updated)
+        selectedAnnot = updated
+        return true
+    }
+
     public func updateSelectedAnnotColor(_ preset: AnnotColorPreset) {
         guard var target = selectedAnnot, let repo = readerRepo else { return }
         pushUndoSnapshot()
@@ -645,7 +737,7 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func updateSelectedAnnotType(_ newType: String) {
-        guard var target = selectedAnnot, !target.isInk, let repo = readerRepo else { return }
+        guard var target = selectedAnnot, target.canEditContents, let repo = readerRepo else { return }
         guard target.type != newType else { return }
         pushUndoSnapshot()
         target.type = newType
@@ -716,6 +808,7 @@ public final class ReaderViewModel: ObservableObject {
     // MARK: - Selection, Crop & Interactions
 
     public func handleTapOnPage(pageIndex: Int, pdfPoint: Point2D) {
+        cancelRecognition()
         cropCapture = nil
         if let hit = hitTestAnnotation(pageIndex: pageIndex, point: pdfPoint) {
             selectedAnnot = hit
@@ -727,6 +820,7 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func handleDragRect(pageIndex: Int, rectPt: RectPt) {
+        cancelRecognition()
         guard rectPt.w >= 4, rectPt.h >= 4 else { return }
         selectedAnnot = nil
         switch toolMode {
@@ -846,9 +940,9 @@ public final class ReaderViewModel: ObservableObject {
         textSelection = nil
     }
 
-    public func underlineCurrentSelection() {
+    public func underlineCurrentSelection(wavy: Bool = false) {
         guard let sel = textSelection else { return }
-        _ = addAnnotation(pageIndex: sel.pageIndex, type: "Underline", quads: sel.quads, contents: sel.text)
+        _ = addAnnotation(pageIndex: sel.pageIndex, type: wavy ? "Squiggly" : "Underline", quads: sel.quads, contents: sel.text)
         textSelection = nil
     }
 
@@ -1016,10 +1110,21 @@ public final class ReaderViewModel: ObservableObject {
         }
     }
 
+    func addSelectionToOutline() {
+        guard let sel = textSelection, !sel.text.isEmpty else { return }
+        let title = sel.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        appendOutlineNode(OutlineNode(title: String(title.prefix(100)), page: sel.pageIndex, y: sel.boundingRect.y))
+        textSelection = nil
+        appState?.showToast("已加入目录")
+    }
+
     public func addOutlineNodeAtCurrentPage(title: String) {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let nodeTitle = clean.isEmpty ? "第 \(currentPage + 1) 页" : clean
-        let newNode = OutlineNode(title: nodeTitle, page: currentPage, y: nil, open: true, children: [])
+        appendOutlineNode(OutlineNode(title: nodeTitle, page: currentPage))
+    }
+
+    private func appendOutlineNode(_ newNode: OutlineNode) {
 
         let targetId: String
         if let activeId = activeOutlineSetId,
@@ -1035,6 +1140,18 @@ public final class ReaderViewModel: ObservableObject {
             outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
             readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
         }
+    }
+
+    func applyOutlineEdit(_ edit: OutlineEdit, title: String, page: Int) -> Bool {
+        guard edit.setID == activeOutlineSetId, (0..<pageCount).contains(page) else { return false }
+        var nodes = activeOutlineNodes
+        guard edit.apply(to: &nodes, title: title, page: page) else { return false }
+        let id = activeOutlineSetId ?? createOutlineSet(name: "自定义目录").id
+        guard let index = outlineSets.firstIndex(where: { $0.id == id }) else { return false }
+        outlineSets[index].items = nodes
+        outlineSets[index].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[index])
+        return true
     }
 
     public func deleteOutlineNode(nodeId: String) {

@@ -145,6 +145,22 @@ public final class ReaderRepo {
         return copy
     }
 
+    func editContents(of original: StoredAnnot, to text: String) throws -> StoredAnnot? {
+        var updated = original
+        updated.contents = text
+        guard original.canEditContents, updated.canEditContents else { return nil }
+        let rows = try db.conn.query(
+            """
+            UPDATE annots SET contents = ?
+            WHERE id = ? AND sha256 = ? AND page_index = ? AND type = ? AND COALESCE(contents, '') = ?
+            RETURNING id
+            """,
+            params: [.text(text), .int(original.id), .text(original.sha256), .int(Int64(original.pageIndex)),
+                     .text(original.type), .text(original.contents)]
+        )
+        return rows.isEmpty ? nil : updated
+    }
+
     public func updateAnnotation(_ annot: StoredAnnot) {
         _ = try? db.conn.execute(
             """
@@ -324,6 +340,24 @@ public final class ReaderRepo {
     }
 
     // MARK: - Layouts & OCR Cache
+
+    func cacheLocalLayout(_ blocks: [LayoutBlock], sha256: String, page: Int) throws -> [LayoutBlock] {
+        guard !blocks.isEmpty else { return [] }
+        func box(_ r: RectPt) -> [Double] { [r.x, r.y, r.right, r.bottom] }
+        let items = blocks.map { block -> [String: Any] in
+            let lines = zip(block.lineBboxes, block.text.components(separatedBy: "\n")).map { rect, text -> [String: Any] in
+                ["bbox": box(rect), "text": text]
+            }
+            return ["type": block.category, "bbox": box(block.bbox), "text": block.text, "lines": lines]
+        }
+        let data = MudJSON.encodeObject(["source": "ipad-local", "blocks": items])
+        guard data != "{}" else { return [] }
+        _ = try db.conn.execute(
+            "INSERT INTO layouts(sha256, page_index, data, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(sha256, page_index) DO NOTHING",
+            params: [.text(sha256), .int(Int64(page)), .text(data), .int(Int64(Date().timeIntervalSince1970 * 1000))]
+        )
+        return loadPageLayoutBlocks(sha256: sha256, pageIndex: page)
+    }
 
     public func loadPageLayoutBlocks(sha256: String, pageIndex: Int) -> [LayoutBlock] {
         guard let raw = try? db.conn.query(
@@ -657,14 +691,17 @@ public final class ReaderRepo {
             guard let o = elem as? [String: Any] else { continue }
             let childrenArr = (o["down"] as? [Any]) ?? (o["children"] as? [Any])
             let uri = (o["uri"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            list.append(OutlineNode(
+            var node = OutlineNode(
                 title: (o["title"] as? String) ?? "未命名",
                 page: max(0, (o["page"] as? NSNumber)?.intValue ?? 0),
                 y: (o["y"] as? NSNumber)?.doubleValue,
                 uri: uri,
                 open: (o["open"] as? Bool) ?? false,
                 children: childrenArr.map(parseOutlineArray) ?? []
-            ))
+            )
+            let extra = o.filter { !["title", "page", "y", "uri", "open", "down", "children"].contains($0.key) }
+            if !extra.isEmpty { node.extraJSON = MudJSON.encodeObject(extra) }
+            list.append(node)
         }
         return list
     }
@@ -675,11 +712,10 @@ public final class ReaderRepo {
 
     private static func encodeOutlineArray(_ nodes: [OutlineNode]) -> [[String: Any]] {
         nodes.map { n in
-            var obj: [String: Any] = [
-                "title": n.title,
-                "page": n.page,
-                "open": n.open,
-            ]
+            var obj = MudJSON.parseDict(n.extraJSON) ?? [:]
+            obj["title"] = n.title
+            obj["page"] = n.page
+            obj["open"] = n.open
             if let y = n.y { obj["y"] = y }
             if let uri = n.uri { obj["uri"] = uri }
             if !n.children.isEmpty {
