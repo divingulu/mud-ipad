@@ -349,7 +349,14 @@ public final class ReaderViewModel: ObservableObject {
         scheduleSessionSave()
     }
 
+    public func toggleZoomLock() {
+        if !session.zoomLocked && fitWidth { setZoom(1) }
+        session.zoomLocked.toggle()
+        scheduleSessionSave()
+    }
+
     public func setZoom(_ nextZoom: Double, disableFitWidth: Bool = true) {
+        guard !session.zoomLocked else { return }
         let clamped = min(max(nextZoom, 0.4), 4.0)
         zoom = clamped
         if disableFitWidth {
@@ -369,6 +376,7 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func toggleFitWidth() {
+        guard !session.zoomLocked else { return }
         fitWidth.toggle()
         if fitWidth {
             zoom = 1.0

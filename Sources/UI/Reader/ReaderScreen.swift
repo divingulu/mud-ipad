@@ -7,6 +7,7 @@ public struct ReaderScreen: View {
     @EnvironmentObject private var appState: AppState
     @StateObject private var viewModel: ReaderViewModel
 
+    @State private var toolbarHidden = false
     @State private var showPageJumpAlert: Bool = false
     @State private var pageJumpInput: String = ""
     @State private var showCropPopover: Bool = false
@@ -18,16 +19,29 @@ public struct ReaderScreen: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            ReaderTopToolbar(
-                viewModel: viewModel,
-                showCropPopover: $showCropPopover,
-                onRequestPageJump: {
-                    pageJumpInput = "\(viewModel.currentPage + 1)"
-                    showPageJumpAlert = true
+            if !toolbarHidden {
+                ReaderTopToolbar(
+                    viewModel: viewModel,
+                    showCropPopover: $showCropPopover,
+                    onRequestPageJump: {
+                        pageJumpInput = "\(viewModel.currentPage + 1)"
+                        showPageJumpAlert = true
+                    },
+                    onHide: { toolbarHidden = true }
+                )
+                Divider()
+            }
+            workspaceBody.overlay(alignment: .topTrailing) {
+                if toolbarHidden {
+                    Button { toolbarHidden = false } label: {
+                        Image(systemName: "chevron.down")
+                            .frame(width: 44, height: 44)
+                            .background(.regularMaterial, in: Circle())
+                    }
+                    .accessibilityLabel("显示工具栏")
+                    .padding(6)
                 }
-            )
-            Divider()
-            workspaceBody
+            }
         }
         .background(appState.theme.canvasBackground)
         .task(id: document.sha256) {
@@ -49,7 +63,7 @@ public struct ReaderScreen: View {
             Button("取消", role: .cancel) {}
             Button("跳转") {
                 if let parsed = Int(pageJumpInput.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    viewModel.jumpToPage(max(0, parsed - 1))
+                    viewModel.jumpToPage(max(1, parsed) - 1)
                 }
             }
         } message: {
@@ -99,6 +113,9 @@ private struct ReaderTopToolbar: View {
     @ObservedObject var viewModel: ReaderViewModel
     @Binding var showCropPopover: Bool
     let onRequestPageJump: () -> Void
+    let onHide: () -> Void
+    @State private var showZoomInput = false
+    @State private var zoomInput = ""
 
     var body: some View {
         HStack(spacing: 8) {
@@ -118,6 +135,7 @@ private struct ReaderTopToolbar: View {
             }
             Divider().frame(height: 20)
             rightPanelAndGlobalGroup
+            toolbarIconButton(systemName: "chevron.up", helpText: "收起工具栏", active: false, action: onHide)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -149,7 +167,9 @@ private struct ReaderTopToolbar: View {
     }
 
     private var pageAndZoomGroup: some View {
-        HStack(spacing: 4) {
+        let locked = viewModel.session.zoomLocked
+        return HStack(spacing: 4) {
+            pageStep(-1)
             Button(action: onRequestPageJump) {
                 Text("\(viewModel.currentPage + 1) / \(max(1, viewModel.pageCount))")
                     .font(.caption.monospacedDigit().weight(.medium))
@@ -161,13 +181,22 @@ private struct ReaderTopToolbar: View {
             }
             .buttonStyle(.plain)
             .help("跳转页码")
-
+            .disabled(viewModel.pageCount == 0)
+            pageStep(1)
             toolbarIconButton(systemName: "minus.magnifyingglass", helpText: "缩小", active: false) {
                 viewModel.zoomOut()
             }
+            .disabled(locked || viewModel.zoom <= 0.4)
 
-            Button {
-                viewModel.toggleFitWidth()
+            Menu {
+                Button(viewModel.fitWidth ? "退出适宽" : "适应页宽") { viewModel.toggleFitWidth() }
+                ForEach([50, 75, 100, 125, 150, 200, 300, 400], id: \.self) { value in
+                    Button("\(value)%") { viewModel.setZoom(Double(value) / 100) }
+                }
+                Button("输入缩放比例…") {
+                    zoomInput = String(Int((viewModel.zoom * 100).rounded()))
+                    showZoomInput = true
+                }
             } label: {
                 Text(viewModel.fitWidth ? "适宽" : "\(Int((viewModel.zoom * 100).rounded()))%")
                     .font(.caption.monospacedDigit().weight(.medium))
@@ -180,12 +209,36 @@ private struct ReaderTopToolbar: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("切换适宽 / 缩放比例")
+            .disabled(locked)
+            .help("选择或输入缩放比例")
+            .alert("输入缩放比例", isPresented: $showZoomInput) {
+                TextField("40–400%", text: $zoomInput).keyboardType(.numberPad)
+                Button("取消", role: .cancel) {}
+                Button("确定") {
+                    if let percent = Int(zoomInput) { viewModel.setZoom(Double(percent) / 100) }
+                }
+                .disabled(!(40...400).contains(Int(zoomInput) ?? 0))
+            }
 
             toolbarIconButton(systemName: "plus.magnifyingglass", helpText: "放大", active: false) {
                 viewModel.zoomIn()
             }
+            .disabled(locked || viewModel.zoom >= 4)
+            toolbarIconButton(systemName: locked ? "lock.fill" : "lock.open", helpText: locked ? "解锁缩放" : "锁定缩放", active: locked) {
+                viewModel.toggleZoomLock()
+            }
+            .disabled(viewModel.pageCount == 0)
         }
+    }
+
+    private func pageStep(_ delta: Int) -> some View {
+        let target = viewModel.currentPage + delta
+        let enabled = (0..<viewModel.pageCount).contains(target)
+        return toolbarIconButton(systemName: delta < 0 ? "chevron.up" : "chevron.down", helpText: delta < 0 ? "上一页" : "下一页", active: false) {
+            viewModel.jumpToPage(target)
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
     }
 
     private var toolModesGroup: some View {
