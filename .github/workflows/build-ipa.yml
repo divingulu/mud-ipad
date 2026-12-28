@@ -32,7 +32,8 @@ concurrency:
 jobs:
   build-and-test:
     name: Test & Build Unsigned IPA
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -190,16 +191,17 @@ jobs:
 
           rm -rf build/ipa dist
           mkdir -p build/ipa/Payload dist
-          cp -R "$APP_PATH" build/ipa/Payload/Mud.app
+          ditto "$APP_PATH" build/ipa/Payload/Mud.app
 
           # 确保移除任何残留签名或描述文件，适配万能签等重签工具
           find build/ipa/Payload/Mud.app -name "_CodeSignature" -type d -exec rm -rf {} +
           find build/ipa/Payload/Mud.app -name "embedded.mobileprovision" -type f -delete
 
-          (cd build/ipa && zip -qry ../../dist/Mud-iPad-unsigned.ipa Payload)
+          (cd build/ipa && ditto -c -k --keepParent Payload ../../dist/Mud-iPad-unsigned.ipa)
 
           IPA_PATH="dist/Mud-iPad-unsigned.ipa"
           test -f "$IPA_PATH"
+          unzip -tq "$IPA_PATH"
           unzip -l "$IPA_PATH" | head -n 25
 
           IPA_SIZE="$(ls -lh "$IPA_PATH" | awk '{print $5}')"
