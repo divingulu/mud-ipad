@@ -54,6 +54,54 @@ public final class WorkspaceRepo {
         setSettingsRaw(Self.encodeAppSettings(settings))
     }
 
+    // MARK: - Dict State & Annot Colors
+
+    public func loadDictState() -> DictState {
+        Self.parseDictState(getSettingRaw("mud.dictState"))
+    }
+
+    public func saveDictState(_ state: DictState) {
+        setSettingRaw("mud.dictState", value: Self.encodeDictState(state))
+    }
+
+    public func loadAnnotColors() -> [AnnotColorPreset] {
+        var result: [AnnotColorPreset] = []
+        if let rows = try? db.conn.query("SELECT id, name, rgb, opacity FROM annot_colors ORDER BY id") {
+            for r in rows {
+                let rgb = ReaderRepo.parseRgb(r.string(2)) ?? [1.0, 0.922, 0.349]
+                result.append(AnnotColorPreset(
+                    id: r.int(0),
+                    name: r.string(1),
+                    rgb: rgb,
+                    opacity: r.double(3, default: 0.45)
+                ))
+            }
+        }
+        if result.isEmpty {
+            return [
+                AnnotColorPreset(id: 1, name: "黄", rgb: [1.0, 0.922, 0.349], opacity: 0.45),
+                AnnotColorPreset(id: 2, name: "红", rgb: [0.94, 0.26, 0.21], opacity: 0.40),
+                AnnotColorPreset(id: 3, name: "绿", rgb: [0.3, 0.69, 0.31], opacity: 0.40),
+            ]
+        }
+        return result
+    }
+
+    public func updateAnnotColor(_ preset: AnnotColorPreset) {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let clampedOpacity = min(max(preset.opacity, 0.05), 1.0)
+        _ = try? db.conn.execute(
+            "INSERT OR REPLACE INTO annot_colors(id, name, rgb, opacity, updated_at) VALUES(?, ?, ?, ?, ?)",
+            params: [
+                .int(Int64(preset.id)),
+                .text(preset.name),
+                .text(ReaderRepo.encodeRgb(preset.rgb)),
+                .double(clampedOpacity),
+                .int(now),
+            ]
+        )
+    }
+
     public func getDatabaseStats() -> [(label: String, count: Int)] {
         let tables: [(table: String, label: String, whereClause: String?)] = [
             ("doc_sources", "文档", nil),
@@ -591,6 +639,67 @@ public final class WorkspaceRepo {
         MudJSON.encodeObject(["x": vp.x, "y": vp.y, "zoom": min(max(vp.zoom, 0.02), 3.0)])
     }
 
+    public static func parseDictState(_ raw: String?) -> DictState {
+        guard let raw else { return DictState() }
+        let decoded = MudJSON.decodeSettingString(raw)
+        guard let o = MudJSON.parseDict(decoded) ?? MudJSON.parseDict(raw) else {
+            return DictState()
+        }
+        let fontDeltaRaw = (o["fontDelta"] as? NSNumber)?.doubleValue ?? 0
+        let fontDelta = fontDeltaRaw.isFinite ? min(max(fontDeltaRaw, -6.0), 12.0) : 0
+        let modeRaw = (o["mode"] as? String) ?? "title"
+        let mode = modeRaw == "fulltext" ? "fulltext" : "title"
+        let scopeRaw = (o["scope"] as? String) ?? "all"
+        let scope = ["all", "mdx", "zim"].contains(scopeRaw) ? scopeRaw : "all"
+        let current = ((o["current"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var history: [String] = []
+        if let arr = o["history"] as? [Any] {
+            for item in arr {
+                if let s = item as? String {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        history.append(trimmed)
+                        if history.count >= 50 { break }
+                    }
+                }
+            }
+        }
+        var position: Int? = nil
+        if let p = (o["position"] as? NSNumber)?.intValue, p >= 0, p < history.count {
+            position = p
+        } else if !history.isEmpty {
+            position = history.count - 1
+        }
+        return DictState(
+            fontDelta: fontDelta,
+            mode: mode,
+            scope: scope,
+            current: current,
+            history: history,
+            position: position
+        )
+    }
+
+    public static func encodeDictState(_ state: DictState) -> String {
+        let clampedDelta = ((min(max(state.fontDelta, -6.0), 12.0) * 10.0).rounded()) / 10.0
+        let mode = state.mode == "fulltext" ? "fulltext" : "title"
+        let scope = ["all", "mdx", "zim"].contains(state.scope) ? state.scope : "all"
+        let trimmedHistory = Array(state.history.suffix(50))
+        var obj: [String: Any] = [
+            "fontDelta": clampedDelta,
+            "mode": mode,
+            "scope": scope,
+            "current": state.current.trimmingCharacters(in: .whitespacesAndNewlines),
+            "history": trimmedHistory,
+        ]
+        if let pos = state.position, pos >= 0, pos < trimmedHistory.count {
+            obj["position"] = pos
+        } else {
+            obj["position"] = NSNull()
+        }
+        return MudJSON.encodeObject(obj)
+    }
+
     public static func parseAppSettings(_ map: [String: String]) -> AppSettings {
         func str(_ key: String, _ fallback: String) -> String {
             guard let raw = map[key] else { return fallback }
@@ -621,10 +730,10 @@ public final class WorkspaceRepo {
         let brightness: Double
         if map["mud.appBrightness"] != nil {
             let v = doubleVal("mud.appBrightness", 100)
-            brightness = min(max(v > 3 ? v / 100.0 : v, 0.5), 1.3)
+            brightness = min(max(v > 3 ? v / 100.0 : v, 0.5), 1.0)
         } else if map["mud.pdfBrightness"] != nil {
             let v = doubleVal("mud.pdfBrightness", 1.0)
-            brightness = min(max(v > 3 ? v / 100.0 : v, 0.5), 1.3)
+            brightness = min(max(v > 3 ? v / 100.0 : v, 0.5), 1.0)
         } else {
             brightness = 1.0
         }
@@ -639,75 +748,178 @@ public final class WorkspaceRepo {
         }
 
         var s = AppSettings()
-        s.colorMode = str("mud.colorMode", "light")
+
+        // 主题三轴（兼容旧 colorMode == "paper" 自动映射为 light + paper）
+        let rawColorMode = str("mud.colorMode", "light")
+        if rawColorMode == "paper" {
+            s.colorMode = "light"
+            s.uiPalette = map["mud.uiPalette"] != nil ? (str("mud.uiPalette", "paper") == "paper" ? "paper" : "default") : "paper"
+        } else {
+            s.colorMode = ["auto", "light", "dark"].contains(rawColorMode) ? rawColorMode : "light"
+            s.uiPalette = str("mud.uiPalette", "default") == "paper" ? "paper" : "default"
+        }
+        s.themeColor = str("mud.themeColor", "geekblue")
+
         s.pdfInverted = boolVal("mud.pdfInverted", false)
         s.pdfPaperTint = map["mud.pdfPaper"] != nil ? boolVal("mud.pdfPaper", false) : boolVal("mud.pdfPaperTint", false)
         s.imageInverted = boolVal("mud.imageInverted", false)
         s.pdfBrightness = brightness
-        s.pageGapPt = min(max(intVal("mud.pageGap", 12), 4), 48)
+        s.pageGapPt = min(max(intVal("mud.pageGap", 12), 0), 160)
         s.referenceBarLeft = boolVal("mud.referenceBarLeft", true)
         s.referenceBarRight = boolVal("mud.referenceBarRight", true)
         s.notesReadonly = boolVal("mud.notesReadonly", false)
         s.notesRefsVisible = boolVal("mud.notesRefsVisible", true)
         s.chatRefsVisible = boolVal("mud.chatRefsVisible", true)
-        s.layoutBoxesVisible = boolVal("mud.layoutBoxesVisible", false)
+        s.referenceJumpMarginX = min(max(intVal("mud.referenceJumpMarginX", 5), 0), 100)
+        s.referenceJumpMarginY = min(max(intVal("mud.referenceJumpMarginY", 20), 0), 100)
+
+        // 版面框（主键 mud.mineru.boxes，兼容回退旧 mud.layoutBoxesVisible）
+        if map["mud.mineru.boxes"] != nil {
+            s.layoutBoxesVisible = boolVal("mud.mineru.boxes", false)
+        } else {
+            s.layoutBoxesVisible = boolVal("mud.layoutBoxesVisible", false)
+        }
+        s.mineruLines = boolVal("mud.mineru.lines", true)
+        s.charBoxes = boolVal("mud.charBoxes", false)
+        s.craftBoxes = boolVal("mud.craftBoxes", false)
+        s.selLayoutColor = boolVal("mud.selLayoutColor", false)
+        s.marqueeLayoutColor = boolVal("mud.marqueeLayoutColor", false)
+        s.outlineButton = boolVal("mud.outlineButton", true)
+        if map["mud.marqueeAlpha"] != nil {
+            s.marqueeAlpha = min(max(intVal("mud.marqueeAlpha", 10), 1), 60)
+        } else if map["mud.marqueeOpacity"] != nil {
+            let v = doubleVal("mud.marqueeOpacity", 10)
+            let pct = v <= 1.0 ? Int((v * 100.0).rounded()) : Int(v.rounded())
+            s.marqueeAlpha = min(max(pct, 1), 60)
+        } else {
+            s.marqueeAlpha = 10
+        }
+
         s.translateVisible = boolVal("mud.translate.visible", true)
-        s.foldLinesVisible = boolVal("mud.fold.lines", false)
+        s.foldLinesVisible = boolVal("mud.fold.lines", true)
         s.translateFoldLinesVisible = boolVal("mud.translate.foldLines", false)
         let ts = str("mud.textSource", "auto")
         s.textSource = ["auto", "native", "mineru"].contains(ts) ? ts : "auto"
         s.protectFormulas = boolVal("translate.protectFormulas", true)
+        let tm = str("translate.mode", "image")
+        s.translateMode = tm == "text" ? "text" : "image"
+
+        // 翻译版面块类型（JSON 数组）
+        if let rawBlocks = map["translate.blockTypes"] {
+            let parsed = MudJSON.parseArray(rawBlocks) ?? MudJSON.parseArray(MudJSON.decodeSettingString(rawBlocks))
+            let list = (parsed?.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) } ?? [])
+                .filter { !$0.isEmpty }
+            s.translateBlockTypes = list.isEmpty ? ["text"] : list
+        } else {
+            s.translateBlockTypes = ["text"]
+        }
+
+        // 8 类通知开关（JSON 对象）
+        var kinds = AppSettings.defaultToastKinds
+        if let rawKinds = map["mud.toastKinds"] {
+            let dict = MudJSON.parseDict(rawKinds) ?? MudJSON.parseDict(MudJSON.decodeSettingString(rawKinds))
+            if let dict {
+                for (k, v) in dict {
+                    if let b = v as? Bool {
+                        kinds[k] = b
+                    } else if let n = v as? NSNumber {
+                        kinds[k] = n.boolValue
+                    }
+                }
+            }
+        }
+        s.toastKinds = kinds
+
         s.apiBaseUrl = str("deepseek.baseUrl", "https://api.deepseek.com/v1")
         s.apiKey = rawStr("deepseek.apiKey", "")
         s.chatModel = str("chat.model", "deepseek-chat")
         s.chatReasoning = str("chat.reasoning", "off")
         s.translateModel = str("translate.model", "deepseek-chat")
+        s.outlineModel = rawStr("mud.pi.model.outline", "")
+        s.titleModel = rawStr("mud.pi.model.title", "")
+        s.conceptsModel = rawStr("mud.pi.model.concepts", "")
+        s.recognizeModel = rawStr("mud.pi.model.recognize", "")
         s.translateTargetLang = str("translate.targetLang", "中文")
         s.translatePrompt = rawStr("translate.prompt", "")
         s.chatSystemPrompt = rawStr("chat.system", "")
-        s.chatExplainPrompt = str("chat.explainPrompt", "请解释这段内容。")
-        s.notesTitlePrompt = str("notes.titlePrompt", s.notesTitlePrompt)
+        s.chatExplainPrompt = str("chat.explainPrompt", AppSettings.defaultExplainPrompt)
+        s.recognizePrompt = rawStr("chat.recognizePrompt", "")
+        s.notesTitlePrompt = str("notes.titlePrompt", AppSettings.defaultNotesTitlePrompt)
         s.defaultAnnotColorId = intVal("mud.annotColorId", 1)
         s.stylusOnlyInk = boolVal("mud.stylusOnlyInk", true)
         s.inkWidthPt = inkWidth
         let autoScroll = str("mud.chat.autoScroll", "top")
         s.chatAutoScroll = ["off", "top", "follow"].contains(autoScroll) ? autoScroll : "top"
+        let tab = str("mud.settingsTab", "reading")
+        s.settingsTab = ["reading", "annot", "analyze", "translate", "chat", "data"].contains(tab) ? tab : "reading"
         return s
     }
 
     public static func encodeAppSettings(_ s: AppSettings) -> [String: String] {
-        [
-            "mud.colorMode": s.colorMode,
+        let colorMode = ["auto", "light", "dark"].contains(s.colorMode) ? s.colorMode : "light"
+        let uiPalette = s.uiPalette == "paper" ? "paper" : "default"
+        let themeColor = s.themeColor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "geekblue" : s.themeColor
+        let brightnessPct = Int((min(max(s.pdfBrightness, 0.5), 1.0) * 100.0).rounded())
+        let pageGap = min(max(s.pageGapPt, 0), 160)
+        let blockTypes = s.translateBlockTypes.isEmpty ? ["text"] : s.translateBlockTypes
+        var toastObj: [String: Any] = [:]
+        for item in AppSettings.allToastKinds {
+            toastObj[item.key] = s.isToastEnabled(item.key)
+        }
+        let tab = ["reading", "annot", "analyze", "translate", "chat", "data"].contains(s.settingsTab) ? s.settingsTab : "reading"
+
+        return [
+            "mud.colorMode": colorMode,
+            "mud.uiPalette": uiPalette,
+            "mud.themeColor": themeColor,
             "mud.pdfInverted": s.pdfInverted ? "1" : "0",
             "mud.pdfPaper": s.pdfPaperTint ? "1" : "0",
             "mud.imageInverted": s.imageInverted ? "1" : "0",
-            "mud.appBrightness": String(Int((min(max(s.pdfBrightness, 0.5), 1.3) * 100.0).rounded())),
-            "mud.pageGap": String(s.pageGapPt),
+            "mud.appBrightness": String(brightnessPct),
+            "mud.pageGap": String(pageGap),
             "mud.referenceBarLeft": s.referenceBarLeft ? "1" : "0",
             "mud.referenceBarRight": s.referenceBarRight ? "1" : "0",
+            "mud.referenceJumpMarginX": String(min(max(s.referenceJumpMarginX, 0), 100)),
+            "mud.referenceJumpMarginY": String(min(max(s.referenceJumpMarginY, 0), 100)),
             "mud.notesReadonly": s.notesReadonly ? "1" : "0",
             "mud.notesRefsVisible": s.notesRefsVisible ? "1" : "0",
             "mud.chatRefsVisible": s.chatRefsVisible ? "1" : "0",
-            "mud.layoutBoxesVisible": s.layoutBoxesVisible ? "1" : "0",
+            "mud.mineru.boxes": s.layoutBoxesVisible ? "1" : "0",
+            "mud.mineru.lines": s.mineruLines ? "1" : "0",
+            "mud.charBoxes": s.charBoxes ? "1" : "0",
+            "mud.craftBoxes": s.craftBoxes ? "1" : "0",
+            "mud.selLayoutColor": s.selLayoutColor ? "1" : "0",
+            "mud.marqueeLayoutColor": s.marqueeLayoutColor ? "1" : "0",
+            "mud.outlineButton": s.outlineButton ? "1" : "0",
+            "mud.marqueeAlpha": String(min(max(s.marqueeAlpha, 1), 60)),
             "mud.translate.visible": s.translateVisible ? "1" : "0",
             "mud.fold.lines": s.foldLinesVisible ? "1" : "0",
             "mud.translate.foldLines": s.translateFoldLinesVisible ? "1" : "0",
             "mud.textSource": ["auto", "native", "mineru"].contains(s.textSource) ? s.textSource : "auto",
+            "mud.toastKinds": MudJSON.encodeObject(toastObj),
             "translate.protectFormulas": s.protectFormulas ? "1" : "0",
+            "translate.mode": MudJSON.quoteString(s.translateMode == "text" ? "text" : "image"),
+            "translate.blockTypes": MudJSON.encodeArray(blockTypes),
             "deepseek.baseUrl": MudJSON.quoteString(s.apiBaseUrl),
             "deepseek.apiKey": MudJSON.quoteString(s.apiKey),
             "chat.model": MudJSON.quoteString(s.chatModel),
             "chat.reasoning": MudJSON.quoteString(s.chatReasoning),
             "translate.model": MudJSON.quoteString(s.translateModel),
+            "mud.pi.model.outline": s.outlineModel,
+            "mud.pi.model.title": s.titleModel,
+            "mud.pi.model.concepts": s.conceptsModel,
+            "mud.pi.model.recognize": s.recognizeModel,
             "translate.targetLang": MudJSON.quoteString(s.translateTargetLang),
             "translate.prompt": MudJSON.quoteString(s.translatePrompt),
             "chat.system": MudJSON.quoteString(s.chatSystemPrompt),
             "chat.explainPrompt": MudJSON.quoteString(s.chatExplainPrompt),
+            "chat.recognizePrompt": MudJSON.quoteString(s.recognizePrompt),
             "notes.titlePrompt": MudJSON.quoteString(s.notesTitlePrompt),
             "mud.annotColorId": String(s.defaultAnnotColorId),
             "mud.stylusOnlyInk": s.stylusOnlyInk ? "1" : "0",
             "mud.inkWidth": String(format: "%.2f", min(max(s.inkWidthPt, 0.8), 10.0)),
             "mud.chat.autoScroll": ["off", "top", "follow"].contains(s.chatAutoScroll) ? s.chatAutoScroll : "top",
+            "mud.settingsTab": tab,
         ]
     }
 }

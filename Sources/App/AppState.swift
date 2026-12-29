@@ -2,6 +2,20 @@ import Foundation
 import SwiftUI
 import UIKit
 
+public struct MudToastItem: Identifiable, Equatable {
+    public let id: UUID
+    public let message: String
+    public let kind: String
+    public let isError: Bool
+
+    public init(id: UUID = UUID(), message: String, kind: String = "general", isError: Bool = false) {
+        self.id = id
+        self.message = message
+        self.kind = kind
+        self.isError = isError
+    }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     public let dataDir: URL
@@ -14,6 +28,7 @@ public final class AppState: ObservableObject {
     public let dictController: DictController
 
     @Published public var settings: AppSettings
+    @Published public var systemIsDark: Bool = false
     @Published public var documents: [LibraryDoc] = []
     @Published public var allTags: [String] = []
     @Published public var activeDoc: LibraryDoc?
@@ -23,12 +38,30 @@ public final class AppState: ObservableObject {
     @Published public var showDictionary: Bool = false
     @Published public var dictionaryQuery: String = ""
     @Published public var showSettings: Bool = false
-    @Published public var toastMessage: String?
+    @Published public var toastStack: [MudToastItem] = []
 
-    private var toastTask: Task<Void, Never>?
+    /// 兼容旧版单条访问接口。
+    public var toastMessage: String? {
+        get { toastStack.last?.message }
+        set {
+            if let msg = newValue {
+                showToast(msg)
+            } else {
+                clearAllToasts()
+            }
+        }
+    }
+
+    private var toastTasks: [UUID: Task<Void, Never>] = [:]
+    private let maxToastCount = 4
 
     public var theme: MudTheme {
-        MudTheme.resolve(settings.colorMode)
+        MudTheme.resolve(
+            colorMode: settings.colorMode,
+            uiPalette: settings.uiPalette,
+            themeColor: settings.themeColor,
+            systemIsDark: systemIsDark
+        )
     }
 
     public init() {
@@ -78,7 +111,7 @@ public final class AppState: ObservableObject {
         if let doc = documents.first(where: { $0.sha256 == sha256 }) {
             openDocument(doc, page: page)
         } else {
-            showToast("当前书库中未找到对应 PDF（SHA: \(sha256.prefix(8))）")
+            showToast("当前书库中未找到对应 PDF（SHA: \(sha256.prefix(8))）", kind: "general", isError: true)
         }
     }
 
@@ -101,36 +134,75 @@ public final class AppState: ObservableObject {
                 let doc = try libraryRepo.importPDF(from: url)
                 refreshLibrary()
                 openDocument(doc)
-                showToast("已导入并打开《\(doc.title)》")
+                showToast("已导入并打开《\(doc.title)》", kind: "general")
             } catch {
-                showToast("导入 PDF 失败：\(error.localizedDescription)")
+                showToast("导入 PDF 失败：\(error.localizedDescription)", kind: "general", isError: true)
             }
         } else if ext == "db" || ext == "sqlite" || ext == "sqlite3" {
             do {
                 _ = try libraryRepo.importDatabase(from: url)
                 settings = workspaceRepo.loadSettings()
                 refreshLibrary()
-                showToast("已导入 data.db")
+                showToast("已导入 data.db", kind: "general")
             } catch {
-                showToast("导入数据库失败：\(error.localizedDescription)")
+                showToast("导入数据库失败：\(error.localizedDescription)", kind: "general", isError: true)
             }
         } else if ext == "mdx" || ext == "mdd" {
             do {
                 _ = try dictController.importDictFile(from: url)
-                showToast("已导入词典文件：\(url.lastPathComponent)")
+                showToast("已导入词典文件：\(url.lastPathComponent)", kind: "general")
             } catch {
-                showToast("导入词典失败：\(error.localizedDescription)")
+                showToast("导入词典失败：\(error.localizedDescription)", kind: "general", isError: true)
             }
         }
     }
 
-    public func showToast(_ message: String) {
-        toastTask?.cancel()
-        toastMessage = message
-        toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+    public func showToast(_ message: String, kind: String = "general", isError: Bool = false) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !isError && !settings.isToastEnabled(kind) {
+            return
+        }
+
+        // 与栈顶同类型同文本时仅续期，不重复堆叠
+        if let last = toastStack.last, last.kind == kind, last.message == trimmed, last.isError == isError {
+            scheduleToastDismiss(id: last.id)
+            return
+        }
+
+        if toastStack.count >= maxToastCount, let oldest = toastStack.first {
+            dismissToast(id: oldest.id, copyToClipboard: false)
+        }
+
+        let item = MudToastItem(message: trimmed, kind: kind, isError: isError)
+        toastStack.append(item)
+        scheduleToastDismiss(id: item.id)
+    }
+
+    public func dismissToast(id: UUID, copyToClipboard: Bool = false) {
+        toastTasks[id]?.cancel()
+        toastTasks.removeValue(forKey: id)
+        guard let idx = toastStack.firstIndex(where: { $0.id == id }) else { return }
+        let removed = toastStack.remove(at: idx)
+        if copyToClipboard {
+            UIPasteboard.general.string = removed.message
+        }
+    }
+
+    public func clearAllToasts() {
+        for task in toastTasks.values {
+            task.cancel()
+        }
+        toastTasks.removeAll()
+        toastStack.removeAll()
+    }
+
+    private func scheduleToastDismiss(id: UUID) {
+        toastTasks[id]?.cancel()
+        toastTasks[id] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
-            self?.toastMessage = nil
+            self?.dismissToast(id: id, copyToClipboard: false)
         }
     }
 }

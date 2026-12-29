@@ -98,28 +98,49 @@ public struct PdfPageOverlayView: View {
     public let theme: MudTheme
     public let cropInsets: CropInsets
     public let toolMode: ReaderToolMode
+    public let isPanMode: Bool
+    public let eraserRadiusPt: Double
     public let activeColor: AnnotColorPreset
     public let annotations: [StoredAnnot]
     public let annotColors: [AnnotColorPreset]
     public let selectedAnnotId: Int64?
+    public let typesetAnnots: [TypesetAnnot]
+    public let selectedTypesetAnnotId: String?
     public let folds: [FoldMark]
     public let searchHighlights: [SearchHighlightQuad]
     public let textSelection: TextSelectionResult?
     public let layoutBlocks: [LayoutBlock]
     public let references: [PageReferenceItem]
+    public let reflowDraft: ReflowPageDraft?
+    public let isReflowBusy: Bool
+    public let isVisualCropping: Bool
+    public let draftCropInsets: CropInsets
+    public let highlightFlashY: Double?
 
+    public let stampImageLoader: ((String) -> UIImage?)?
     public let onTapPoint: (Point2D, Bool) -> Void
     public let onDragRect: (RectPt) -> Void
     public let onInkStroke: ([InkPointPt]) -> Void
+    public let onInkLasso: (([Point2D]) -> Void)?
     public let onEraseBegin: () -> Void
     public let onErasePoint: (Point2D) -> Void
     public let onEraseEnd: () -> Void
     public let onToggleFold: (Int) -> Void
     public let onDeleteFold: (Int) -> Void
+    public let onEditFold: ((Int) -> Void)?
+    public let onSelectTypesetAnnot: ((TypesetAnnot) -> Void)?
+    public let onAddTypesetAnnot: ((Int, String) -> Void)?
+    public let onSelectStamp: ((StoredAnnot) -> Void)?
+    public let onUpdateStampRect: ((Int64, RectPt) -> Void)?
+    public let onUpdateDraftCrop: ((CropInsets) -> Void)?
+    public let onToggleReflow: ((Bool) -> Void)?
+    public let onTriggerReflow: (() -> Void)?
+    public let onPasteStampHere: (() -> Void)?
     public let onSelectReference: (PageReferenceItem) -> Void
 
     @Environment(\.displayScale) private var displayScale
     @State private var renderedImage: UIImage?
+    @State private var activeRefPopoverClusterId: String?
 
     public init(
         engine: PdfEngine,
@@ -129,23 +150,43 @@ public struct PdfPageOverlayView: View {
         theme: MudTheme,
         cropInsets: CropInsets,
         toolMode: ReaderToolMode,
+        isPanMode: Bool = false,
+        eraserRadiusPt: Double = 11.0,
         activeColor: AnnotColorPreset,
         annotations: [StoredAnnot],
         annotColors: [AnnotColorPreset],
         selectedAnnotId: Int64?,
+        typesetAnnots: [TypesetAnnot] = [],
+        selectedTypesetAnnotId: String? = nil,
         folds: [FoldMark],
         searchHighlights: [SearchHighlightQuad],
         textSelection: TextSelectionResult?,
         layoutBlocks: [LayoutBlock],
         references: [PageReferenceItem],
+        reflowDraft: ReflowPageDraft? = nil,
+        isReflowBusy: Bool = false,
+        isVisualCropping: Bool = false,
+        draftCropInsets: CropInsets = CropInsets(),
+        highlightFlashY: Double? = nil,
+        stampImageLoader: ((String) -> UIImage?)? = nil,
         onTapPoint: @escaping (Point2D, Bool) -> Void,
         onDragRect: @escaping (RectPt) -> Void,
         onInkStroke: @escaping ([InkPointPt]) -> Void,
+        onInkLasso: (([Point2D]) -> Void)? = nil,
         onEraseBegin: @escaping () -> Void,
         onErasePoint: @escaping (Point2D) -> Void,
         onEraseEnd: @escaping () -> Void,
         onToggleFold: @escaping (Int) -> Void,
         onDeleteFold: @escaping (Int) -> Void,
+        onEditFold: ((Int) -> Void)? = nil,
+        onSelectTypesetAnnot: ((TypesetAnnot) -> Void)? = nil,
+        onAddTypesetAnnot: ((Int, String) -> Void)? = nil,
+        onSelectStamp: ((StoredAnnot) -> Void)? = nil,
+        onUpdateStampRect: ((Int64, RectPt) -> Void)? = nil,
+        onUpdateDraftCrop: ((CropInsets) -> Void)? = nil,
+        onToggleReflow: ((Bool) -> Void)? = nil,
+        onTriggerReflow: (() -> Void)? = nil,
+        onPasteStampHere: (() -> Void)? = nil,
         onSelectReference: @escaping (PageReferenceItem) -> Void
     ) {
         self.engine = engine
@@ -155,28 +196,52 @@ public struct PdfPageOverlayView: View {
         self.theme = theme
         self.cropInsets = cropInsets
         self.toolMode = toolMode
+        self.isPanMode = isPanMode
+        self.eraserRadiusPt = eraserRadiusPt
         self.activeColor = activeColor
         self.annotations = annotations
         self.annotColors = annotColors
         self.selectedAnnotId = selectedAnnotId
+        self.typesetAnnots = typesetAnnots
+        self.selectedTypesetAnnotId = selectedTypesetAnnotId
         self.folds = folds
         self.searchHighlights = searchHighlights
         self.textSelection = textSelection
         self.layoutBlocks = layoutBlocks
         self.references = references
+        self.reflowDraft = reflowDraft
+        self.isReflowBusy = isReflowBusy
+        self.isVisualCropping = isVisualCropping
+        self.draftCropInsets = draftCropInsets
+        self.highlightFlashY = highlightFlashY
+        self.stampImageLoader = stampImageLoader
         self.onTapPoint = onTapPoint
         self.onDragRect = onDragRect
         self.onInkStroke = onInkStroke
+        self.onInkLasso = onInkLasso
         self.onEraseBegin = onEraseBegin
         self.onErasePoint = onErasePoint
         self.onEraseEnd = onEraseEnd
         self.onToggleFold = onToggleFold
         self.onDeleteFold = onDeleteFold
+        self.onEditFold = onEditFold
+        self.onSelectTypesetAnnot = onSelectTypesetAnnot
+        self.onAddTypesetAnnot = onAddTypesetAnnot
+        self.onSelectStamp = onSelectStamp
+        self.onUpdateStampRect = onUpdateStampRect
+        self.onUpdateDraftCrop = onUpdateDraftCrop
+        self.onToggleReflow = onToggleReflow
+        self.onTriggerReflow = onTriggerReflow
+        self.onPasteStampHere = onPasteStampHere
         self.onSelectReference = onSelectReference
     }
 
     private var pageSize: PageSizePt {
         engine.pageSize(at: pageIndex)
+    }
+
+    private var effectiveCropForDisplay: CropInsets {
+        isVisualCropping ? CropInsets() : cropInsets
     }
 
     private var flowLayout: PageFlowLayout {
@@ -185,13 +250,13 @@ public struct PdfPageOverlayView: View {
             pdfWidth: pageSize.width,
             pdfHeight: pageSize.height,
             folds: folds,
-            crop: cropInsets,
+            crop: effectiveCropForDisplay,
             showTranslations: settings.translateVisible
         )
     }
 
     private var mapper: PageCoordinateMapper {
-        PageCoordinateMapper(flowLayout: flowLayout, crop: cropInsets, displayWidth: displayWidth)
+        PageCoordinateMapper(flowLayout: flowLayout, crop: effectiveCropForDisplay, displayWidth: displayWidth)
     }
 
     private var renderScale: CGFloat {
@@ -209,35 +274,156 @@ public struct PdfPageOverlayView: View {
         let currentMapper = mapper
         let currentFlow = currentMapper.flowLayout
 
-        ZStack(alignment: .topLeading) {
-            pageSurfaceCanvas(mapper: currentMapper)
+        Group {
+            if let draft = reflowDraft, draft.visible {
+                reflowCardView(draft: draft, minHeight: currentMapper.displayHeight)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    pageSurfaceCanvas(mapper: currentMapper)
 
-            PageInteractionOverlay(
-                mapper: currentMapper,
-                toolMode: toolMode,
-                stylusOnlyInk: settings.stylusOnlyInk,
-                inkWidthPt: settings.inkWidthPt,
-                activeColor: activeColor,
-                onTapPoint: onTapPoint,
-                onDragRect: onDragRect,
-                onInkStroke: onInkStroke,
-                onEraseBegin: onEraseBegin,
-                onErasePoint: onErasePoint,
-                onEraseEnd: onEraseEnd
+                    if !isVisualCropping {
+                        PageInteractionOverlay(
+                            mapper: currentMapper,
+                            toolMode: toolMode,
+                            isPanMode: isPanMode,
+                            stylusOnlyInk: settings.stylusOnlyInk,
+                            inkWidthPt: settings.inkWidthPt,
+                            eraserRadiusPt: eraserRadiusPt,
+                            activeColor: activeColor,
+                            onTapPoint: onTapPoint,
+                            onDragRect: onDragRect,
+                            onInkStroke: onInkStroke,
+                            onInkLasso: onInkLasso,
+                            onEraseBegin: onEraseBegin,
+                            onErasePoint: onErasePoint,
+                            onEraseEnd: onEraseEnd
+                        )
+                        .frame(width: currentMapper.displayWidth, height: currentMapper.displayHeight)
+                    }
+
+                    stampsOverlayLayer(mapper: currentMapper)
+
+                    foldGapOverlayLayer(flow: currentFlow, mapper: currentMapper)
+
+                    referenceBarsLayer(mapper: currentMapper)
+
+                    if let flashY = highlightFlashY,
+                       let flowY = currentFlow.pdfYToFlowY(flashY) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(theme.accent.opacity(0.24))
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(theme.accent, lineWidth: 1.5))
+                            .frame(width: max(40, currentMapper.displayWidth - 20), height: 28)
+                            .offset(x: 10, y: max(0, CGFloat(flowY) * currentMapper.scale - 14))
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+
+                    if isVisualCropping {
+                        VisualCropOverlayLayer(
+                            pageSize: pageSize,
+                            displaySize: CGSize(width: currentMapper.displayWidth, height: currentMapper.displayHeight),
+                            scale: currentMapper.scale,
+                            draftCrop: draftCropInsets,
+                            onUpdate: { next in onUpdateDraftCrop?(next) }
+                        )
+                    } else {
+                        pageCornerMenuOverlay
+                    }
+                }
+                .frame(width: currentMapper.displayWidth, height: currentMapper.displayHeight, alignment: .topLeading)
+                .background(settings.pdfPaperTint ? Color(red: 0.969, green: 0.953, blue: 0.910) : Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .shadow(color: Color.black.opacity(0.14), radius: 5, x: 0, y: 2)
+                .task(id: renderTaskId) {
+                    await loadRenderedPage()
+                }
+            }
+        }
+    }
+
+    private func reflowCardView(draft: ReflowPageDraft, minHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("第 \(pageIndex + 1) 页 · 原文重排", systemImage: "doc.plaintext")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                Spacer()
+                if isReflowBusy {
+                    ProgressView().controlSize(.mini)
+                }
+                if let onTriggerReflow {
+                    Button("重新重排") { onTriggerReflow() }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(isReflowBusy)
+                }
+                Button("恢复原页") {
+                    onToggleReflow?(false)
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+            Divider()
+            MarkdownView(
+                text: draft.markdown,
+                fontSize: 15,
+                imageInverted: settings.imageInverted
             )
-            .frame(width: currentMapper.displayWidth, height: currentMapper.displayHeight)
-
-            foldGapOverlayLayer(flow: currentFlow, mapper: currentMapper)
-
-            referenceBarsLayer(mapper: currentMapper)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: currentMapper.displayWidth, height: currentMapper.displayHeight, alignment: .topLeading)
-        .background(settings.pdfPaperTint ? Color(red: 0.969, green: 0.953, blue: 0.910) : Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-        .shadow(color: Color.black.opacity(0.14), radius: 5, x: 0, y: 2)
-        .task(id: renderTaskId) {
-            await loadRenderedPage()
+        .padding(18)
+        .frame(width: displayWidth, alignment: .topLeading)
+        .frame(minHeight: min(max(minHeight, 260), 680), alignment: .topLeading)
+        .background(settings.pdfPaperTint ? Color(red: 0.969, green: 0.953, blue: 0.910) : theme.surfaceBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(theme.accent.opacity(0.35), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.12), radius: 5, x: 0, y: 2)
+    }
+
+    private var pageCornerMenuOverlay: some View {
+        HStack(spacing: 4) {
+            Spacer()
+            if isReflowBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .padding(6)
+                    .background(.ultraThinMaterial, in: Circle())
+            } else {
+                Menu {
+                    if let draft = reflowDraft {
+                        Button {
+                            onToggleReflow?(!draft.visible)
+                        } label: {
+                            Label(draft.visible ? "恢复原页" : "查看重排稿", systemImage: "doc.plaintext")
+                        }
+                    }
+                    if let onTriggerReflow {
+                        Button {
+                            onTriggerReflow()
+                        } label: {
+                            Label("用模型重排本页", systemImage: "text.alignleft")
+                        }
+                    }
+                    if let onPasteStampHere {
+                        Button {
+                            onPasteStampHere()
+                        } label: {
+                            Label("粘贴图片为贴图", systemImage: "photo.badge.plus")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.secondaryText.opacity(0.65))
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+            }
         }
+        .padding(.top, 4)
+        .padding(.trailing, 4)
     }
 
     // MARK: - Canvas Drawing
@@ -327,6 +513,7 @@ public struct PdfPageOverlayView: View {
 
     private func drawAnnotations(in context: inout GraphicsContext, mapper: PageCoordinateMapper) {
         for annot in annotations {
+            if annot.isImageStamp { continue }
             let baseColor = resolveAnnotColor(annot)
             let opacity = resolveAnnotOpacity(annot)
 
@@ -489,6 +676,31 @@ public struct PdfPageOverlayView: View {
         return annot.isInk ? 0.92 : 0.48
     }
 
+    // MARK: - Image Stamps Layer (Draggable & Proportionally Resizable)
+
+    private func stampsOverlayLayer(mapper: PageCoordinateMapper) -> some View {
+        let stamps = annotations.filter { $0.isImageStamp }
+        return ZStack(alignment: .topLeading) {
+            ForEach(stamps) { stamp in
+                if let rect = stamp.quads.first?.rect,
+                   let firstSlice = mapper.pdfRectToViewSlices(rect).first {
+                    StampOverlayItemView(
+                        annot: stamp,
+                        pdfRect: rect,
+                        viewFrame: firstSlice,
+                        mapper: mapper,
+                        image: stamp.imageAssetId.flatMap { stampImageLoader?($0) },
+                        imageInverted: settings.imageInverted,
+                        isSelected: stamp.id == selectedAnnotId,
+                        theme: theme,
+                        onSelect: { onSelectStamp?(stamp) },
+                        onCommitRect: { newRect in onUpdateStampRect?(stamp.id, newRect) }
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Fold Bars & Translation Cards
 
     private func foldGapOverlayLayer(flow: PageFlowLayout, mapper: PageCoordinateMapper) -> some View {
@@ -498,10 +710,16 @@ public struct PdfPageOverlayView: View {
                     let y = CGFloat(flowTop) * mapper.scale
                     let h = max(22, CGFloat(flowHeight) * mapper.scale)
                     if fold.blank {
+                        let foldTypesetAnnots = typesetAnnots.filter { $0.foldIndex == foldIndex }
                         FoldBlankGapCard(
                             fold: fold,
+                            typesetAnnots: foldTypesetAnnots,
+                            selectedTypesetAnnotId: selectedTypesetAnnotId,
                             theme: theme,
                             showGuideBorder: settings.translateFoldLinesVisible,
+                            onEdit: { onEditFold?(foldIndex) },
+                            onSelectTypesetAnnot: { ta in onSelectTypesetAnnot?(ta) },
+                            onQuickAnnotateText: { text in onAddTypesetAnnot?(foldIndex, text) },
                             onDelete: { onDeleteFold(foldIndex) }
                         )
                         .frame(width: mapper.displayWidth, height: h)
@@ -521,46 +739,107 @@ public struct PdfPageOverlayView: View {
         }
     }
 
-    // MARK: - Margin Reference Bars
+    // MARK: - Margin Reference Bars (with Summary Preview Popover)
 
-    private func referenceBarsLayer(mapper: PageCoordinateMapper) -> some View {
+    private struct RefBarCluster: Identifiable {
+        let id: String
+        let isLeft: Bool
+        let barTop: CGFloat
+        let barHeight: CGFloat
+        let primaryKind: String
+        let items: [PageReferenceItem]
+    }
+
+    private func buildRefClusters(mapper: PageCoordinateMapper) -> [RefBarCluster] {
         let filtered = references.filter { ref in
             if ref.kind == "chat" { return settings.chatRefsVisible }
             if ref.kind == "note" { return settings.notesRefsVisible }
             return true
         }
+        var clusters: [RefBarCluster] = []
+        for ref in filtered {
+            let yStart = ref.yPt ?? (mapper.flowLayout.visiblePdfTop + 8)
+            guard let flowStart = mapper.flowLayout.pdfYToFlowY(yStart) else { continue }
+            let flowEnd: Double = {
+                if let endY = ref.endYPt, let fe = mapper.flowLayout.pdfYToFlowY(endY) {
+                    return max(fe, flowStart + 18)
+                }
+                return flowStart + 24
+            }()
+            let barTop = CGFloat(flowStart) * mapper.scale
+            let barH = max(18, CGFloat(flowEnd - flowStart) * mapper.scale)
+            let placeLeft = (ref.kind == "note" && settings.referenceBarLeft)
+                || (!settings.referenceBarRight && settings.referenceBarLeft)
+
+            if let idx = clusters.firstIndex(where: { $0.isLeft == placeLeft && abs($0.barTop - barTop) <= 22 }) {
+                var merged = clusters[idx]
+                let top = min(merged.barTop, barTop)
+                let bottom = max(merged.barTop + merged.barHeight, barTop + barH)
+                merged = RefBarCluster(
+                    id: merged.id,
+                    isLeft: placeLeft,
+                    barTop: top,
+                    barHeight: max(18, bottom - top),
+                    primaryKind: merged.primaryKind,
+                    items: merged.items + [ref]
+                )
+                clusters[idx] = merged
+            } else {
+                clusters.append(RefBarCluster(
+                    id: ref.id,
+                    isLeft: placeLeft,
+                    barTop: barTop,
+                    barHeight: barH,
+                    primaryKind: ref.kind,
+                    items: [ref]
+                ))
+            }
+        }
+        return clusters
+    }
+
+    private func referenceBarsLayer(mapper: PageCoordinateMapper) -> some View {
+        let clusters = buildRefClusters(mapper: mapper)
         return ZStack(alignment: .topLeading) {
             if settings.referenceBarLeft || settings.referenceBarRight {
-                ForEach(filtered) { ref in
-                    let yStart = ref.yPt ?? (mapper.flowLayout.visiblePdfTop + 8)
-                    if let flowStart = mapper.flowLayout.pdfYToFlowY(yStart) {
-                        let flowEnd: Double = {
-                            if let endY = ref.endYPt, let fe = mapper.flowLayout.pdfYToFlowY(endY) {
-                                return max(fe, flowStart + 18)
-                            }
-                            return flowStart + 24
-                        }()
-                        let barTop = CGFloat(flowStart) * mapper.scale
-                        let barH = max(18, CGFloat(flowEnd - flowStart) * mapper.scale)
-                        let barColor: Color = ref.kind == "chat" ? theme.accent : Color.green
-                        let placeLeft = (ref.kind == "note" && settings.referenceBarLeft)
-                            || (!settings.referenceBarRight && settings.referenceBarLeft)
-
-                        Button {
-                            onSelectReference(ref)
-                        } label: {
+                ForEach(clusters) { cluster in
+                    let barColor: Color = cluster.primaryKind == "chat" ? theme.accent : Color.green
+                    Button {
+                        activeRefPopoverClusterId = cluster.id
+                    } label: {
+                        ZStack(alignment: .top) {
                             RoundedRectangle(cornerRadius: 2.5)
-                                .fill(barColor.opacity(0.75))
-                                .frame(width: 5, height: barH)
-                                .padding(.horizontal, 4)
+                                .fill(barColor.opacity(0.8))
+                                .frame(width: 5, height: cluster.barHeight)
+                            if cluster.items.count > 1 {
+                                Text("\(cluster.items.count)")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 3)
+                                    .background(barColor, in: Capsule())
+                                    .offset(y: -8)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .help("\(ref.label): \(ref.snippet.prefix(40))")
-                        .offset(
-                            x: placeLeft ? 2 : max(0, mapper.displayWidth - 15),
-                            y: barTop
+                        .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: Binding(
+                        get: { activeRefPopoverClusterId == cluster.id },
+                        set: { if !$0 && activeRefPopoverClusterId == cluster.id { activeRefPopoverClusterId = nil } }
+                    )) {
+                        ReferenceClusterPopoverView(
+                            items: cluster.items,
+                            theme: theme,
+                            onSelect: { ref in
+                                activeRefPopoverClusterId = nil
+                                onSelectReference(ref)
+                            }
                         )
                     }
+                    .offset(
+                        x: cluster.isLeft ? 2 : max(0, mapper.displayWidth - 15),
+                        y: cluster.barTop
+                    )
                 }
             }
         }
@@ -648,8 +927,13 @@ private struct FoldCollapsedStrip: View {
 
 private struct FoldBlankGapCard: View {
     let fold: FoldMark
+    let typesetAnnots: [TypesetAnnot]
+    let selectedTypesetAnnotId: String?
     let theme: MudTheme
     let showGuideBorder: Bool
+    let onEdit: () -> Void
+    let onSelectTypesetAnnot: (TypesetAnnot) -> Void
+    let onQuickAnnotateText: (String) -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -658,32 +942,101 @@ private struct FoldBlankGapCard: View {
             if trimmed.isEmpty {
                 HStack {
                     Spacer()
-                    Text("空白插空区域")
+                    Text("空白插空区域（点击编辑）")
                         .font(.caption)
                         .foregroundStyle(theme.secondaryText)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { onEdit() }
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    Text(trimmed)
-                        .font(.system(size: min(max(CGFloat(fold.fontSize ?? 12.5), 10), 18)))
-                        .foregroundStyle(theme.primaryText)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(trimmed)
+                            .font(.system(size: min(max(CGFloat(fold.fontSize ?? 12.5), 10), 18)))
+                            .foregroundStyle(theme.primaryText)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .onTapGesture { onEdit() }
+
+                        if !typesetAnnots.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(typesetAnnots) { ta in
+                                        let col = Color(
+                                            red: ta.colorRgb.count > 0 ? ta.colorRgb[0] : 1.0,
+                                            green: ta.colorRgb.count > 1 ? ta.colorRgb[1] : 0.92,
+                                            blue: ta.colorRgb.count > 2 ? ta.colorRgb[2] : 0.35
+                                        )
+                                        let isSel = ta.id == selectedTypesetAnnotId
+                                        Button {
+                                            onSelectTypesetAnnot(ta)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Circle().fill(col).frame(width: 7, height: 7)
+                                                Text(ta.text.prefix(24))
+                                                    .font(.caption2)
+                                                    .underline(ta.type == "Underline", color: col)
+                                                    .lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                ta.type == "Highlight" ? col.opacity(0.28) : theme.surfaceBackground,
+                                                in: Capsule()
+                                            )
+                                            .overlay(
+                                                Capsule().stroke(isSel ? theme.accent : col.opacity(0.6), lineWidth: isSel ? 1.5 : 0.8)
+                                            )
+                                            .foregroundStyle(theme.primaryText)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .padding(.trailing, 54)
                 }
             }
 
-            Button(role: .destructive, action: onDelete) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(theme.secondaryText.opacity(0.7))
-                    .padding(6)
+            HStack(spacing: 2) {
+                if !trimmed.isEmpty {
+                    Button {
+                        let snippet = String(trimmed.prefix(48))
+                        onQuickAnnotateText(snippet)
+                    } label: {
+                        Image(systemName: "highlighter")
+                            .font(.caption2)
+                            .foregroundStyle(theme.secondaryText.opacity(0.8))
+                            .padding(5)
+                    }
+                    .buttonStyle(.plain)
+                    .help("批注此译文")
+                }
+
+                Button(action: onEdit) {
+                    Image(systemName: "pencil.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText.opacity(0.8))
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("编辑译文/插空")
+
+                Button(role: .destructive, action: onDelete) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText.opacity(0.7))
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("移除此译文/插空")
             }
-            .buttonStyle(.plain)
-            .help("移除此译文/插空")
+            .padding(2)
         }
         .background(theme.elevatedBackground.opacity(0.95))
         .overlay(
@@ -696,18 +1049,299 @@ private struct FoldBlankGapCard: View {
     }
 }
 
+// MARK: - Reference Summary Popover & Stamp Item & Visual Crop Overlay
+
+private struct ReferenceClusterPopoverView: View {
+    let items: [PageReferenceItem]
+    let theme: MudTheme
+    let onSelect: (PageReferenceItem) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("页面引用（\(items.count)）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.secondaryText)
+                Spacer()
+            }
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items) { item in
+                        Button {
+                            onSelect(item)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(item.kind == "note" ? "笔记" : "对话")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(
+                                            (item.kind == "note" ? Color.green : theme.accent).opacity(0.16),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(item.kind == "note" ? Color.green : theme.accent)
+                                    Text(item.label)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(theme.primaryText)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(theme.secondaryText)
+                                }
+                                if !item.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(item.snippet)
+                                        .font(.caption2)
+                                        .foregroundStyle(theme.secondaryText)
+                                        .lineLimit(3)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(theme.elevatedBackground, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(12)
+        .frame(width: 280)
+    }
+}
+
+private struct StampOverlayItemView: View {
+    let annot: StoredAnnot
+    let pdfRect: RectPt
+    let viewFrame: CGRect
+    let mapper: PageCoordinateMapper
+    let image: UIImage?
+    let imageInverted: Bool
+    let isSelected: Bool
+    let theme: MudTheme
+    let onSelect: () -> Void
+    let onCommitRect: (RectPt) -> Void
+
+    @State private var moveDelta: CGSize = .zero
+    @State private var scaleFactor: CGFloat = 1.0
+
+    var body: some View {
+        let curW = max(24, viewFrame.width * scaleFactor)
+        let curH = max(24, viewFrame.height * scaleFactor)
+        let curX = viewFrame.minX + moveDelta.width
+        let curY = viewFrame.minY + moveDelta.height
+
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let image {
+                    let imgView = Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                    if imageInverted {
+                        imgView.colorInvert()
+                    } else {
+                        imgView
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.elevatedBackground)
+                        .overlay {
+                            Image(systemName: "photo")
+                                .foregroundStyle(theme.secondaryText)
+                        }
+                }
+            }
+            .frame(width: curW, height: curH)
+            .clipped()
+            .overlay(
+                RoundedRectangle(cornerRadius: 3)
+                    .stroke(isSelected ? theme.accent : Color.clear, lineWidth: 2)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture { onSelect() }
+            .gesture(
+                DragGesture(minimumDistance: 3)
+                    .onChanged { val in
+                        moveDelta = val.translation
+                    }
+                    .onEnded { val in
+                        let dxPt = Double(val.translation.width / mapper.scale)
+                        let dyPt = Double(val.translation.height / mapper.scale)
+                        let next = RectPt(
+                            x: max(0, pdfRect.x + dxPt),
+                            y: max(0, pdfRect.y + dyPt),
+                            w: pdfRect.w,
+                            h: pdfRect.h
+                        )
+                        moveDelta = .zero
+                        onCommitRect(next)
+                    }
+            )
+
+            if isSelected {
+                Circle()
+                    .fill(theme.accent)
+                    .frame(width: 16, height: 16)
+                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                    .offset(x: 6, y: 6)
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { val in
+                                let raw = (viewFrame.width + val.translation.width) / max(20, viewFrame.width)
+                                scaleFactor = min(max(raw, 0.3), 4.0)
+                            }
+                            .onEnded { _ in
+                                let factor = Double(scaleFactor)
+                                let next = RectPt(
+                                    x: pdfRect.x,
+                                    y: pdfRect.y,
+                                    w: max(20, pdfRect.w * factor),
+                                    h: max(20, pdfRect.h * factor)
+                                )
+                                scaleFactor = 1.0
+                                onCommitRect(next)
+                            }
+                    )
+            }
+        }
+        .offset(x: curX, y: curY)
+    }
+}
+
+private struct VisualCropOverlayLayer: View {
+    let pageSize: PageSizePt
+    let displaySize: CGSize
+    let scale: CGFloat
+    let draftCrop: CropInsets
+    let onUpdate: (CropInsets) -> Void
+
+    var body: some View {
+        let leftPx = min(max(0, CGFloat(draftCrop.left) * scale), displaySize.width * 0.45)
+        let rightPx = min(max(0, CGFloat(draftCrop.right) * scale), displaySize.width * 0.45)
+        let topPx = min(max(0, CGFloat(draftCrop.top) * scale), displaySize.height * 0.45)
+        let bottomPx = min(max(0, CGFloat(draftCrop.bottom) * scale), displaySize.height * 0.45)
+
+        ZStack(alignment: .topLeading) {
+            // 外部半透明遮罩
+            Color.black.opacity(0.32)
+                .frame(width: leftPx, height: displaySize.height)
+            Color.black.opacity(0.32)
+                .frame(width: rightPx, height: displaySize.height)
+                .offset(x: displaySize.width - rightPx)
+            Color.black.opacity(0.32)
+                .frame(width: max(0, displaySize.width - leftPx - rightPx), height: topPx)
+                .offset(x: leftPx)
+            Color.black.opacity(0.32)
+                .frame(width: max(0, displaySize.width - leftPx - rightPx), height: bottomPx)
+                .offset(x: leftPx, y: displaySize.height - bottomPx)
+
+            // 左裁切线
+            cropEdgeHandle(
+                label: "左 \(Int(draftCrop.left))pt",
+                isVertical: true,
+                length: displaySize.height
+            )
+            .offset(x: max(0, leftPx - 14), y: 0)
+            .gesture(DragGesture().onChanged { val in
+                let pt = Double(val.location.x / max(scale, 0.1))
+                var next = draftCrop
+                next.left = min(max(0, pt), pageSize.width * 0.45)
+                onUpdate(next)
+            })
+
+            // 右裁切线
+            cropEdgeHandle(
+                label: "右 \(Int(draftCrop.right))pt",
+                isVertical: true,
+                length: displaySize.height
+            )
+            .offset(x: max(0, displaySize.width - rightPx - 14), y: 0)
+            .gesture(DragGesture().onChanged { val in
+                let pt = Double((displaySize.width - val.location.x) / max(scale, 0.1))
+                var next = draftCrop
+                next.right = min(max(0, pt), pageSize.width * 0.45)
+                onUpdate(next)
+            })
+
+            // 上裁切线
+            cropEdgeHandle(
+                label: "上 \(Int(draftCrop.top))pt",
+                isVertical: false,
+                length: displaySize.width
+            )
+            .offset(x: 0, y: max(0, topPx - 14))
+            .gesture(DragGesture().onChanged { val in
+                let pt = Double(val.location.y / max(scale, 0.1))
+                var next = draftCrop
+                next.top = min(max(0, pt), pageSize.height * 0.45)
+                onUpdate(next)
+            })
+
+            // 下裁切线
+            cropEdgeHandle(
+                label: "下 \(Int(draftCrop.bottom))pt",
+                isVertical: false,
+                length: displaySize.width
+            )
+            .offset(x: 0, y: max(0, displaySize.height - bottomPx - 14))
+            .gesture(DragGesture().onChanged { val in
+                let pt = Double((displaySize.height - val.location.y) / max(scale, 0.1))
+                var next = draftCrop
+                next.bottom = min(max(0, pt), pageSize.height * 0.45)
+                onUpdate(next)
+            })
+        }
+        .frame(width: displaySize.width, height: displaySize.height, alignment: .topLeading)
+    }
+
+    private func cropEdgeHandle(label: String, isVertical: Bool, length: CGFloat) -> some View {
+        ZStack {
+            if isVertical {
+                Rectangle()
+                    .fill(Color.blue)
+                    .frame(width: 2.5, height: length)
+                Text(label)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.blue, in: Capsule())
+                    .foregroundStyle(.white)
+            } else {
+                Rectangle()
+                    .fill(Color.blue)
+                    .frame(width: length, height: 2.5)
+                Text(label)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.blue, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: isVertical ? 28 : length, height: isVertical ? length : 28)
+        .contentShape(Rectangle())
+    }
+}
+
 // MARK: - UIKit Gesture & Pencil Pressure Layer
 
 private struct PageInteractionOverlay: UIViewRepresentable {
     let mapper: PageCoordinateMapper
     let toolMode: ReaderToolMode
+    let isPanMode: Bool
     let stylusOnlyInk: Bool
     let inkWidthPt: Double
+    let eraserRadiusPt: Double
     let activeColor: AnnotColorPreset
 
     let onTapPoint: (Point2D, Bool) -> Void
     let onDragRect: (RectPt) -> Void
     let onInkStroke: ([InkPointPt]) -> Void
+    let onInkLasso: (([Point2D]) -> Void)?
     let onEraseBegin: () -> Void
     let onErasePoint: (Point2D) -> Void
     let onEraseEnd: () -> Void
@@ -721,12 +1355,15 @@ private struct PageInteractionOverlay: UIViewRepresentable {
     func updateUIView(_ uiView: PageInteractionUIView, context: Context) {
         uiView.mapper = mapper
         uiView.toolMode = toolMode
+        uiView.isPanMode = isPanMode
         uiView.stylusOnlyInk = stylusOnlyInk
         uiView.inkWidthPt = inkWidthPt
+        uiView.eraserRadiusPt = eraserRadiusPt
         uiView.activeColor = activeColor
         uiView.onTapPoint = onTapPoint
         uiView.onDragRect = onDragRect
         uiView.onInkStroke = onInkStroke
+        uiView.onInkLasso = onInkLasso
         uiView.onEraseBegin = onEraseBegin
         uiView.onErasePoint = onErasePoint
         uiView.onEraseEnd = onEraseEnd
@@ -737,19 +1374,23 @@ private struct PageInteractionOverlay: UIViewRepresentable {
 private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     var mapper: PageCoordinateMapper?
     var toolMode: ReaderToolMode = .browse
+    var isPanMode: Bool = false
     var stylusOnlyInk: Bool = true
     var inkWidthPt: Double = 2.0
+    var eraserRadiusPt: Double = 11.0
     var activeColor: AnnotColorPreset = AnnotColorPreset(id: 1, name: "黄", rgb: [1, 0.92, 0.35], opacity: 0.63)
 
     var onTapPoint: ((Point2D, Bool) -> Void)?
     var onDragRect: ((RectPt) -> Void)?
     var onInkStroke: (([InkPointPt]) -> Void)?
+    var onInkLasso: (([Point2D]) -> Void)?
     var onEraseBegin: (() -> Void)?
     var onErasePoint: ((Point2D) -> Void)?
     var onEraseEnd: (() -> Void)?
 
     private let liveInkLayer = CAShapeLayer()
     private let liveRectLayer = CAShapeLayer()
+    private let liveLassoLayer = CAShapeLayer()
     private let eraserCursorLayer = CAShapeLayer()
 
     private lazy var strokeRecognizer = StylusDragGestureRecognizer(target: self, action: #selector(handleStrokeGesture(_:)))
@@ -758,6 +1399,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     private lazy var longPressSelectRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPressSelect(_:)))
 
     private var currentInkPoints: [InkPointPt] = []
+    private var currentLassoPoints: [Point2D] = []
     private var dragOriginView: CGPoint?
     private var dragCurrentView: CGPoint?
 
@@ -773,6 +1415,12 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
 
         liveRectLayer.lineWidth = 1.5
         layer.addSublayer(liveRectLayer)
+
+        liveLassoLayer.fillColor = UIColor.systemRed.withAlphaComponent(0.12).cgColor
+        liveLassoLayer.strokeColor = UIColor.systemRed.withAlphaComponent(0.85).cgColor
+        liveLassoLayer.lineWidth = 1.6
+        liveLassoLayer.lineDashPattern = [5, 4]
+        layer.addSublayer(liveLassoLayer)
 
         eraserCursorLayer.fillColor = UIColor.systemRed.withAlphaComponent(0.18).cgColor
         eraserCursorLayer.strokeColor = UIColor.systemRed.withAlphaComponent(0.75).cgColor
@@ -807,12 +1455,13 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     func syncRecognizerConfig() {
         strokeRecognizer.toolMode = toolMode
         strokeRecognizer.stylusOnlyInk = stylusOnlyInk
-        doubleTap.isEnabled = toolMode == .browse
-        longPressSelectRecognizer.isEnabled = (toolMode == .browse)
+        doubleTap.isEnabled = toolMode == .browse && !isPanMode
+        longPressSelectRecognizer.isEnabled = (toolMode == .browse && !isPanMode)
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard super.point(inside: point, with: event) else { return false }
+        if isPanMode { return false }
         if let mapper, mapper.isInsideFoldGap(viewY: point.y) {
             return false
         }
@@ -822,6 +1471,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     // MARK: - UIGestureRecognizerDelegate
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if isPanMode { return false }
         if let mapper, mapper.isInsideFoldGap(viewY: touch.location(in: self).y) {
             return false
         }
@@ -829,7 +1479,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
 
         if gestureRecognizer === strokeRecognizer {
             switch toolMode {
-            case .ink, .eraser:
+            case .ink, .eraser, .inkLasso:
                 // 开启仅 Apple Pencil 时，手指触摸完全放行给 ScrollView 滚动/缩放防误触
                 return stylusOnlyInk ? isPencil : true
             case .highlight, .underline, .square, .cropBox:
@@ -845,7 +1495,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
         }
 
         if gestureRecognizer === tapRecognizer {
-            if (toolMode == .ink || toolMode == .eraser) && (isPencil || !stylusOnlyInk) {
+            if (toolMode == .ink || toolMode == .eraser || toolMode == .inkLasso) && (isPencil || !stylusOnlyInk) {
                 return false
             }
             return true
@@ -910,8 +1560,63 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
             handleInkGesture(gr, mapper: mapper)
         case .eraser:
             handleEraserGesture(gr, mapper: mapper)
+        case .inkLasso:
+            handleLassoGesture(gr, mapper: mapper)
         case .browse, .highlight, .underline, .square, .cropBox:
             handleRectDragGesture(gr, mapper: mapper)
+        }
+    }
+
+    private func handleLassoGesture(_ gr: StylusDragGestureRecognizer, mapper: PageCoordinateMapper) {
+        switch gr.state {
+        case .began:
+            currentLassoPoints = []
+            for (pt, _) in gr.consumeBufferedSamples() {
+                currentLassoPoints.append(mapper.viewPointToPdf(pt))
+            }
+            renderLiveLasso(mapper: mapper)
+        case .changed:
+            for (pt, _) in gr.consumeBufferedSamples() {
+                let pdf = mapper.viewPointToPdf(pt)
+                if let last = currentLassoPoints.last, hypot(last.x - pdf.x, last.y - pdf.y) < 1.5 { continue }
+                currentLassoPoints.append(pdf)
+            }
+            renderLiveLasso(mapper: mapper)
+        case .ended:
+            for (pt, _) in gr.consumeBufferedSamples() {
+                currentLassoPoints.append(mapper.viewPointToPdf(pt))
+            }
+            let finished = currentLassoPoints
+            currentLassoPoints = []
+            clearLiveLayers()
+            if finished.count >= 3 {
+                onInkLasso?(finished)
+            }
+        default:
+            currentLassoPoints = []
+            clearLiveLayers()
+        }
+    }
+
+    private func renderLiveLasso(mapper: PageCoordinateMapper) {
+        guard currentLassoPoints.count >= 2 else {
+            liveLassoLayer.path = nil
+            return
+        }
+        let bezier = UIBezierPath()
+        var started = false
+        for p in currentLassoPoints {
+            guard let vp = mapper.pdfPointToView(p) else { continue }
+            if !started {
+                bezier.move(to: vp)
+                started = true
+            } else {
+                bezier.addLine(to: vp)
+            }
+        }
+        if started {
+            bezier.close()
+            liveLassoLayer.path = bezier.cgPath
         }
     }
 
@@ -996,7 +1701,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func updateEraserCursor(at point: CGPoint, mapper: PageCoordinateMapper) {
-        let radius = max(10, CGFloat(11.0) * mapper.scale)
+        let radius = max(6, CGFloat(eraserRadiusPt) * mapper.scale)
         let circle = UIBezierPath(
             ovalIn: CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
         )
@@ -1059,6 +1764,7 @@ private final class PageInteractionUIView: UIView, UIGestureRecognizerDelegate {
     private func clearLiveLayers() {
         liveInkLayer.path = nil
         liveRectLayer.path = nil
+        liveLassoLayer.path = nil
         eraserCursorLayer.path = nil
     }
 
@@ -1105,7 +1811,7 @@ private final class StylusDragGestureRecognizer: UIGestureRecognizer {
             return
         }
         guard let touch = touches.first else { return }
-        if (toolMode == .ink || toolMode == .eraser) && stylusOnlyInk && touch.type != .pencil {
+        if (toolMode == .ink || toolMode == .eraser || toolMode == .inkLasso) && stylusOnlyInk && touch.type != .pencil {
             state = .failed
             return
         }
@@ -1114,7 +1820,7 @@ private final class StylusDragGestureRecognizer: UIGestureRecognizer {
         initialPoint = loc
         recordTouches([touch])
 
-        if toolMode == .ink || toolMode == .eraser {
+        if toolMode == .ink || toolMode == .eraser || toolMode == .inkLasso {
             state = .began
         }
     }

@@ -62,11 +62,11 @@ final class MudCoreTests: XCTestCase {
         XCTAssertEqual(presets.count, 3)
         XCTAssertEqual(presets[0].name, "黄")
         assertRgbEqual(presets[0].rgb, [1.0, 0.922, 0.349])
-        XCTAssertEqual(presets[0].opacity, 0.63, accuracy: 1e-6)
+        XCTAssertEqual(presets[0].opacity, 0.45, accuracy: 1e-6)
 
         XCTAssertEqual(presets[1].name, "红")
         assertRgbEqual(presets[1].rgb, [0.94, 0.26, 0.21])
-        XCTAssertEqual(presets[1].opacity, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(presets[1].opacity, 0.40, accuracy: 1e-6)
 
         XCTAssertEqual(presets[2].name, "绿")
         assertRgbEqual(presets[2].rgb, [0.3, 0.69, 0.31])
@@ -302,7 +302,8 @@ final class MudCoreTests: XCTestCase {
 
     func testAppSettingsCodecAlignment() {
         var original = AppSettings()
-        original.colorMode = "paper"
+        original.colorMode = "light"
+        original.uiPalette = "paper"
         original.pdfInverted = true
         original.pdfPaperTint = true
         original.imageInverted = true
@@ -347,18 +348,18 @@ final class MudCoreTests: XCTestCase {
         let decoded = WorkspaceRepo.parseAppSettings(encoded)
         XCTAssertEqual(decoded, original)
 
-        // 验证亮度百分比范围夹紧（50..130）与小数兼容
+        // 验证亮度百分比范围夹紧（50..100）与小数兼容
         let lowBrightness = WorkspaceRepo.parseAppSettings(["mud.appBrightness": "30"])
         XCTAssertEqual(lowBrightness.pdfBrightness, 0.5, accuracy: 1e-6)
 
         let highBrightness = WorkspaceRepo.parseAppSettings(["mud.appBrightness": "160"])
-        XCTAssertEqual(highBrightness.pdfBrightness, 1.3, accuracy: 1e-6)
+        XCTAssertEqual(highBrightness.pdfBrightness, 1.0, accuracy: 1e-6)
 
-        let decimalBrightness = WorkspaceRepo.parseAppSettings(["mud.appBrightness": "1.15"])
-        XCTAssertEqual(decimalBrightness.pdfBrightness, 1.15, accuracy: 1e-6)
+        let decimalBrightness = WorkspaceRepo.parseAppSettings(["mud.appBrightness": "0.85"])
+        XCTAssertEqual(decimalBrightness.pdfBrightness, 0.85, accuracy: 1e-6)
 
         let encodedHigh = WorkspaceRepo.encodeAppSettings(highBrightness)
-        XCTAssertEqual(encodedHigh["mud.appBrightness"], "130")
+        XCTAssertEqual(encodedHigh["mud.appBrightness"], "100")
     }
 
     // MARK: - 6. InkGeometry Codec & Hit Test

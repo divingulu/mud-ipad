@@ -374,8 +374,8 @@ public final class MudDatabase {
             }
             let now = Int64(Date().timeIntervalSince1970 * 1000)
             let defaults: [(Int64, String, String, Double)] = [
-                (1, "黄", "[1,0.922,0.349]", 0.63),
-                (2, "红", "[0.94,0.26,0.21]", 0.45),
+                (1, "黄", "[1,0.922,0.349]", 0.45),
+                (2, "红", "[0.94,0.26,0.21]", 0.40),
                 (3, "绿", "[0.3,0.69,0.31]", 0.40),
             ]
             for (id, name, rgb, opacity) in defaults {

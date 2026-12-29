@@ -53,7 +53,12 @@ struct OutlineEditor: View {
                 LabeledContent("页码（共 \(viewModel.pageCount) 页）") {
                     TextField("页码", text: $page).keyboardType(.numberPad).multilineTextAlignment(.trailing)
                 }
-                Button("使用当前页") { page = String(viewModel.currentPage + 1) }
+                Button("使用当前页（第 \(viewModel.currentPage + 1) 页）") { page = String(viewModel.currentPage + 1) }
+                if let uri = edit.node.uri, uri.hasPrefix("mud-img:") {
+                    LabeledContent("类型") {
+                        Text("截图目录项").foregroundStyle(.secondary)
+                    }
+                }
                 if edit.setID == nil { Text("将另存为自定义目录，不修改 PDF 内置目录。").foregroundStyle(.secondary) }
             }
             .navigationTitle(edit.addChild ? "添加子目录" : "编辑目录")

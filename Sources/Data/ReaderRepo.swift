@@ -70,8 +70,8 @@ public final class ReaderRepo {
         }
         if result.isEmpty {
             return [
-                AnnotColorPreset(id: 1, name: "黄", rgb: [1.0, 0.922, 0.349], opacity: 0.63),
-                AnnotColorPreset(id: 2, name: "红", rgb: [0.94, 0.26, 0.21], opacity: 0.45),
+                AnnotColorPreset(id: 1, name: "黄", rgb: [1.0, 0.922, 0.349], opacity: 0.45),
+                AnnotColorPreset(id: 2, name: "红", rgb: [0.94, 0.26, 0.21], opacity: 0.40),
                 AnnotColorPreset(id: 3, name: "绿", rgb: [0.3, 0.69, 0.31], opacity: 0.40),
             ]
         }
@@ -502,7 +502,7 @@ public final class ReaderRepo {
         let src = (srcObj?["url"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackSrc
         let title = (srcObj?["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
         let page = max(0, (obj["page"] as? NSNumber)?.intValue ?? 0)
-        let pageOffset = min(max((obj["pageOffset"] as? NSNumber)?.doubleValue ?? 0, 0), 1)
+        let pageOffset = min(max((obj["pageOffset"] as? NSNumber)?.doubleValue ?? 0, -16.0), 16.0)
         let scrollX = min(max((obj["scrollX"] as? NSNumber)?.doubleValue ?? 0, 0), 1)
         let zoom = min(max((obj["zoom"] as? NSNumber)?.doubleValue ?? 1.0, 0.4), 6.0)
         let fit = (obj["fit"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "width"
@@ -542,7 +542,7 @@ public final class ReaderRepo {
         obj["source"] = srcObj
         obj["sha256"] = session.sha256
         obj["page"] = max(0, session.page)
-        obj["pageOffset"] = min(max(session.pageOffset, 0), 1)
+        obj["pageOffset"] = min(max(session.pageOffset, -16.0), 16.0)
         obj["scrollX"] = min(max(session.scrollX, 0), 1)
         obj["zoom"] = session.zoom
         obj["fit"] = session.fit

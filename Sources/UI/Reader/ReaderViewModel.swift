@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,7 @@ public enum ReaderToolMode: String, CaseIterable, Identifiable {
     case square
     case ink
     case eraser
+    case inkLasso
     case cropBox
 
     public var id: String { rawValue }
@@ -21,6 +23,7 @@ public enum ReaderToolMode: String, CaseIterable, Identifiable {
         case .square: return "方框"
         case .ink: return "手写"
         case .eraser: return "橡皮"
+        case .inkLasso: return "套索"
         case .cropBox: return "框选"
         }
     }
@@ -33,6 +36,7 @@ public enum ReaderToolMode: String, CaseIterable, Identifiable {
         case .square: return "rectangle"
         case .ink: return "pencil.tip"
         case .eraser: return "eraser"
+        case .inkLasso: return "lasso"
         case .cropBox: return "crop"
         }
     }
@@ -155,6 +159,42 @@ public struct SearchHighlightQuad: Equatable {
     }
 }
 
+public struct ReflowPageDraft: Equatable {
+    public var markdown: String
+    public var visible: Bool
+
+    public init(markdown: String, visible: Bool = true) {
+        self.markdown = markdown
+        self.visible = visible
+    }
+}
+
+public struct OutlineChapterFilter: Equatable {
+    public let title: String
+    public let startPage: Int
+    public let endPage: Int
+
+    public init(title: String, startPage: Int, endPage: Int) {
+        self.title = title
+        self.startPage = startPage
+        self.endPage = endPage
+    }
+}
+
+public struct DocumentInfoSummary: Equatable {
+    public let fileName: String
+    public let pageCount: Int
+    public let fileSizeBytes: Int64
+    public let sha256: String
+    public let pdfTitle: String
+    public let pdfAuthor: String
+    public let pdfSubject: String
+    public let pdfCreator: String
+    public let pdfProducer: String
+    public let creationDateText: String
+    public let watermarkSummary: String
+}
+
 @MainActor
 public final class ReaderViewModel: ObservableObject {
     public let document: LibraryDoc
@@ -164,35 +204,54 @@ public final class ReaderViewModel: ObservableObject {
     @Published public private(set) var pageCount: Int = 0
     @Published public var currentPage: Int = 0
     @Published public private(set) var scrollTargetPage: Int?
+    @Published public private(set) var scrollTargetYFraction: Double?
     @Published public private(set) var scrollTargetToken: Int = 0
+    @Published public var highlightFlashPage: Int?
+    @Published public var highlightFlashY: Double?
 
     @Published public var session: ReaderSession
     @Published public var zoom: Double = 1.0
     @Published public var fitWidth: Bool = true
     @Published public var cropInsets: CropInsets = CropInsets()
+    @Published public var isVisualCropping: Bool = false
+    @Published public var draftCropInsets: CropInsets = CropInsets()
 
     @Published public var toolMode: ReaderToolMode = .browse
+    @Published public var isPanMode: Bool = false
     @Published public var annotColors: [AnnotColorPreset] = []
     @Published public var activeColorId: Int = 1
     @Published public var squareFilled: Bool = false
+    @Published public var inkUseDarkInk: Bool = false
+    @Published public var inkEraserDiameterPt: Double = 22.0
 
     @Published public var annotations: [StoredAnnot] = []
     @Published public var selectedAnnot: StoredAnnot?
+    @Published public var typesetAnnots: [TypesetAnnot] = []
+    @Published public var selectedTypesetAnnot: TypesetAnnot?
     @Published public private(set) var canUndo: Bool = false
     @Published public private(set) var canRedo: Bool = false
 
     @Published public var folds: [FoldMark] = []
+    @Published public var editingFoldIndex: Int?
+
+    @Published public var reflowDrafts: [Int: ReflowPageDraft] = [:]
+    @Published public var reflowBusyPages: Set<Int> = []
 
     @Published public var builtinOutline: [OutlineNode] = []
     @Published public var outlineSets: [OutlineSet] = []
     @Published public var activeOutlineSetId: String?
     @Published public var isGeneratingOutline: Bool = false
     @Published public var outlineError: String?
+    @Published public private(set) var canUndoOutline: Bool = false
+    @Published public private(set) var canRedoOutline: Bool = false
+    @Published public var annotChapterFilter: OutlineChapterFilter?
 
     @Published public var pageReferences: [PageReferenceItem] = []
     @Published public var layoutBlocksByPage: [Int: [LayoutBlock]] = [:]
 
+    @Published public var showInlineFindBar: Bool = false
     @Published public var searchQuery: String = ""
+    @Published public var searchHistory: [String] = []
     @Published public var inDocHits: [InDocSearchHit] = []
     @Published public var activeHitIndex: Int = -1
     @Published public var crossDocHits: [GlobalSearchHit] = []
@@ -200,11 +259,15 @@ public final class ReaderViewModel: ObservableObject {
 
     @Published public var textSelection: TextSelectionResult?
     @Published public var cropCapture: CropCaptureResult?
+    @Published public var isBusyCropAction: Bool = false
 
     @Published public var pendingNoteQuote: String?
     @Published public var pendingChatQuote: String?
     @Published public var pendingChatImageBase64: String?
     @Published public var pendingTranslateText: String?
+    @Published public var notesPanelReloadToken: Int = 0
+    @Published public var chatPanelReloadToken: Int = 0
+    @Published public var isConceptsFullscreen: Bool = false
 
     @Published public var showSidebar: Bool = true
     @Published public var sidebarTab: ReaderSidebarTab = .outline
@@ -218,15 +281,21 @@ public final class ReaderViewModel: ObservableObject {
     private var recognition: Task<Void, Never>?
     private var loadedLayoutPages: Set<Int> = []
     private var ocrTextCache: [Int: PageTextModel?] = [:]
+    private var stampImageCache: [String: UIImage] = [:]
+    private var outlineImageCache: [String: UIImage] = [:]
 
     private var undoStack: [[StoredAnnot]] = []
     private var redoStack: [[StoredAnnot]] = []
+    private var outlineUndoStack: [[OutlineNode]] = []
+    private var outlineRedoStack: [[OutlineNode]] = []
     private let maxUndoDepth: Int = 50
     private var eraseSessionSnapshot: [StoredAnnot]?
     private var eraseSessionDidMutate: Bool = false
 
     private var saveSessionTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var highlightFlashTask: Task<Void, Never>?
+    private static let searchHistoryKey = "mud.reader.searchHistory"
 
     public init(document: LibraryDoc) {
         self.document = document
@@ -298,6 +367,7 @@ public final class ReaderViewModel: ObservableObject {
         self.cropInsets = restored.crop
 
         self.annotations = repo.loadAnnotations(sha256: document.sha256)
+        self.typesetAnnots = repo.loadTypesetAnnots(sha256: document.sha256)
         self.folds = repo.loadFolds(sha256: document.sha256)
         self.outlineSets = repo.loadOutlineSets(sha256: document.sha256)
         if let savedSetId = restored.outlineSetId,
@@ -307,6 +377,8 @@ public final class ReaderViewModel: ObservableObject {
             self.activeOutlineSetId = nil
         }
         self.pageReferences = repo.loadPageReferences(sha256: document.sha256)
+        self.searchHistory = (UserDefaults.standard.stringArray(forKey: Self.searchHistoryKey) ?? [])
+        loadAllReflowDrafts()
 
         guard let pdfEngine = PdfEngine(url: document.fileURL) else {
             self.loadError = "无法打开 PDF 文件：\(document.fileURL.lastPathComponent)"
@@ -334,16 +406,35 @@ public final class ReaderViewModel: ObservableObject {
         return min(max(page, 0), pageCount - 1)
     }
 
-    public func jumpToPage(_ page: Int) {
+    public func jumpToPage(_ page: Int, yPt: Double? = nil) {
         cancelRecognition()
         let clamped = clampPage(page)
         currentPage = clamped
         session.page = clamped
         scrollTargetPage = clamped
+        if let yPt, let eng = engine {
+            let h = max(1.0, eng.pageSize(at: clamped).height)
+            scrollTargetYFraction = min(max(yPt / h, 0.0), 1.0)
+            triggerHighlightFlash(pageIndex: clamped, yPt: yPt)
+        } else {
+            scrollTargetYFraction = nil
+        }
         scrollTargetToken += 1
         textSelection = nil
         prefetchLayoutsAround(clamped)
         scheduleSessionSave()
+    }
+
+    public func triggerHighlightFlash(pageIndex: Int, yPt: Double?) {
+        highlightFlashTask?.cancel()
+        highlightFlashPage = pageIndex
+        highlightFlashY = yPt
+        highlightFlashTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.highlightFlashPage = nil
+            self?.highlightFlashY = nil
+        }
     }
 
     public func setCurrentPageFromScroll(_ page: Int) {
@@ -398,22 +489,85 @@ public final class ReaderViewModel: ObservableObject {
         scheduleSessionSave()
     }
 
+    public func beginVisualCrop() {
+        draftCropInsets = cropInsets
+        isVisualCropping = true
+        textSelection = nil
+        cropCapture = nil
+        selectedAnnot = nil
+        selectedTypesetAnnot = nil
+    }
+
+    public func cancelVisualCrop() {
+        isVisualCropping = false
+        draftCropInsets = cropInsets
+    }
+
+    public func resetVisualCrop() {
+        draftCropInsets = CropInsets()
+        updateCropInsets(CropInsets())
+        isVisualCropping = false
+        appState?.showToast("已恢复整页显示")
+    }
+
+    public func confirmVisualCrop() {
+        updateCropInsets(draftCropInsets)
+        isVisualCropping = false
+        appState?.showToast("已应用页边裁剪")
+    }
+
     public func selectColor(_ preset: AnnotColorPreset) {
         activeColorId = preset.id
+        inkUseDarkInk = false
         appState?.updateSettings { settings in
             settings.defaultAnnotColorId = preset.id
         }
+    }
+
+    public var effectiveInkPreset: AnnotColorPreset {
+        if inkUseDarkInk {
+            return AnnotColorPreset(id: 0, name: "深墨", rgb: [0.12, 0.14, 0.18], opacity: 0.94)
+        }
+        return activeColorPreset
     }
 
     public func setToolMode(_ mode: ReaderToolMode) {
         cancelRecognition()
         toolMode = mode
         if mode != .browse {
+            isPanMode = false
             textSelection = nil
         }
         if mode != .cropBox {
             cropCapture = nil
         }
+    }
+
+    public func togglePanMode() {
+        isPanMode.toggle()
+        if isPanMode {
+            toolMode = .browse
+            textSelection = nil
+            cropCapture = nil
+        }
+    }
+
+    public func updateSidebarScroll(tab: ReaderSidebarTab, index: Int) {
+        let clamped = max(0, index)
+        switch tab {
+        case .outline:
+            guard session.sidebarOutlineScroll != clamped else { return }
+            session.sidebarOutlineScroll = clamped
+        case .thumbs:
+            guard session.sidebarThumbsScroll != clamped else { return }
+            session.sidebarThumbsScroll = clamped
+        case .annots:
+            guard session.sidebarAnnotsScroll != clamped else { return }
+            session.sidebarAnnotsScroll = clamped
+        case .search:
+            return
+        }
+        scheduleSessionSave()
     }
 
     public func toggleRightPanel(_ panel: ReaderRightPanel) {
@@ -662,7 +816,7 @@ public final class ReaderViewModel: ObservableObject {
         let stroke = InkGeometry.buildStroke(points: points, size: widthPt)
         let quad = InkGeometry.boundingQuad(stroke)
         let encoded = InkGeometry.encodeContents(stroke)
-        let preset = activeColorPreset
+        let preset = effectiveInkPreset
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let draft = StoredAnnot(
             id: 0,
@@ -672,7 +826,7 @@ public final class ReaderViewModel: ObservableObject {
             quads: [quad],
             colorRgb: preset.rgb,
             opacity: 0.92,
-            colorId: preset.id,
+            colorId: preset.id > 0 ? preset.id : nil,
             squareStyle: nil,
             contents: encoded,
             createdAt: now
@@ -680,6 +834,178 @@ public final class ReaderViewModel: ObservableObject {
         let saved = repo.insertAnnotation(draft)
         annotations.append(saved)
         return saved
+    }
+
+    public func eraseInkInsideLasso(pageIndex: Int, polygon: [Point2D]) {
+        guard polygon.count >= 3, let repo = readerRepo else { return }
+        var removedIds: [Int64] = []
+        for annot in annotations where annot.pageIndex == pageIndex && annot.isInk {
+            if let stroke = InkGeometry.decodeContents(annot.contents) {
+                let hit = stroke.points.contains { pt in
+                    Self.pointInPolygon(Point2D(x: pt.x, y: pt.y), polygon: polygon)
+                }
+                if hit {
+                    removedIds.append(annot.id)
+                }
+            }
+        }
+        guard !removedIds.isEmpty else { return }
+        pushUndoSnapshot()
+        let idSet = Set(removedIds)
+        for id in removedIds {
+            repo.deleteAnnotation(id: id)
+        }
+        annotations.removeAll { idSet.contains($0.id) }
+        if let sel = selectedAnnot, idSet.contains(sel.id) {
+            selectedAnnot = nil
+        }
+        appState?.showToast("已删除 \(removedIds.count) 笔手写", kind: "annot")
+    }
+
+    private static func pointInPolygon(_ p: Point2D, polygon: [Point2D]) -> Bool {
+        var inside = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let pi = polygon[i]
+            let pj = polygon[j]
+            let intersects = ((pi.y > p.y) != (pj.y > p.y))
+                && (p.x < (pj.x - pi.x) * (p.y - pi.y) / ((pj.y - pi.y) == 0 ? 1e-9 : (pj.y - pi.y)) + pi.x)
+            if intersects { inside.toggle() }
+            j = i
+        }
+        return inside
+    }
+
+    // MARK: - Stamp (Image Annotation) & TypesetAnnots
+
+    public func loadStampImage(assetId: String) -> UIImage? {
+        if let cached = stampImageCache[assetId] { return cached }
+        guard let asset = appState?.workspaceRepo.loadNoteImage(id: assetId),
+              let img = UIImage(data: asset.data) else { return nil }
+        stampImageCache[assetId] = img
+        return img
+    }
+
+    @discardableResult
+    public func createStampAnnotation(pageIndex: Int, rectPt: RectPt, image: UIImage) -> StoredAnnot? {
+        guard let pngData = image.pngData(), let repo = readerRepo, let ws = appState?.workspaceRepo else { return nil }
+        let assetId = ws.saveNoteImage(
+            sha256: document.sha256,
+            mime: "image/png",
+            width: Int(image.size.width * image.scale),
+            height: Int(image.size.height * image.scale),
+            data: pngData
+        )
+        stampImageCache[assetId] = image
+        let quad = QuadPt.fromRect(x0: rectPt.x, y0: rectPt.y, x1: rectPt.right, y1: rectPt.bottom)
+        pushUndoSnapshot()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let draft = StoredAnnot(
+            id: 0,
+            sha256: document.sha256,
+            pageIndex: pageIndex,
+            type: "Stamp",
+            quads: [quad],
+            colorRgb: nil,
+            opacity: 1.0,
+            colorId: nil,
+            squareStyle: nil,
+            contents: "mud-img:\(assetId)",
+            createdAt: now
+        )
+        let saved = repo.insertAnnotation(draft)
+        annotations.append(saved)
+        selectedAnnot = saved
+        appState?.showToast("已添加贴图注释", kind: "annot")
+        return saved
+    }
+
+    public func pasteClipboardImageAsStamp(on pageIndex: Int? = nil) {
+        guard let img = UIPasteboard.general.image else {
+            appState?.showToast("剪贴板中没有图片", kind: "annot", isError: true)
+            return
+        }
+        let targetPage = clampPage(pageIndex ?? currentPage)
+        let sz = engine?.pageSize(at: targetPage) ?? PageSizePt(width: 595, height: 842)
+        let aspect = Double(max(1, img.size.height)) / Double(max(1, img.size.width))
+        let w = min(sz.width * 0.42, 240.0)
+        let h = min(max(40.0, w * aspect), sz.height * 0.45)
+        let rect = RectPt(x: max(16, (sz.width - w) * 0.5), y: max(24, (sz.height - h) * 0.35), w: w, h: h)
+        _ = createStampAnnotation(pageIndex: targetPage, rectPt: rect, image: img)
+    }
+
+    public func updateStampRect(annotId: Int64, newRect: RectPt) {
+        guard let idx = annotations.firstIndex(where: { $0.id == annotId }),
+              let repo = readerRepo else { return }
+        pushUndoSnapshot()
+        var target = annotations[idx]
+        target.quads = [QuadPt.fromRect(x0: newRect.x, y0: newRect.y, x1: newRect.right, y1: newRect.bottom)]
+        repo.updateAnnotation(target)
+        annotations[idx] = target
+        if selectedAnnot?.id == annotId {
+            selectedAnnot = target
+        }
+    }
+
+    public func typesetAnnots(for pageIndex: Int) -> [TypesetAnnot] {
+        typesetAnnots.filter { $0.pageIndex == pageIndex }
+    }
+
+    public func typesetAnnots(for pageIndex: Int, foldIndex: Int) -> [TypesetAnnot] {
+        typesetAnnots.filter { $0.pageIndex == pageIndex && $0.foldIndex == foldIndex }
+    }
+
+    public func addTypesetAnnot(
+        pageIndex: Int,
+        foldIndex: Int,
+        type: String = "Highlight",
+        text: String,
+        colorOverride: AnnotColorPreset? = nil
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let preset = colorOverride ?? activeColorPreset
+        let item = TypesetAnnot(
+            id: UUID().uuidString,
+            pageIndex: pageIndex,
+            foldIndex: foldIndex,
+            type: type,
+            quads: [],
+            colorRgb: preset.rgb,
+            opacity: preset.opacity,
+            text: trimmed
+        )
+        typesetAnnots.append(item)
+        readerRepo?.saveTypesetAnnots(sha256: document.sha256, items: typesetAnnots)
+        selectedTypesetAnnot = item
+        appState?.showToast("已添加译文批注", kind: "annot")
+    }
+
+    public func updateTypesetAnnotColor(_ annot: TypesetAnnot, preset: AnnotColorPreset) {
+        guard let idx = typesetAnnots.firstIndex(where: { $0.id == annot.id }) else { return }
+        typesetAnnots[idx].colorRgb = preset.rgb
+        typesetAnnots[idx].opacity = preset.opacity
+        readerRepo?.saveTypesetAnnots(sha256: document.sha256, items: typesetAnnots)
+        if selectedTypesetAnnot?.id == annot.id {
+            selectedTypesetAnnot = typesetAnnots[idx]
+        }
+    }
+
+    public func toggleTypesetAnnotType(_ annot: TypesetAnnot) {
+        guard let idx = typesetAnnots.firstIndex(where: { $0.id == annot.id }) else { return }
+        typesetAnnots[idx].type = (typesetAnnots[idx].type == "Underline") ? "Highlight" : "Underline"
+        readerRepo?.saveTypesetAnnots(sha256: document.sha256, items: typesetAnnots)
+        if selectedTypesetAnnot?.id == annot.id {
+            selectedTypesetAnnot = typesetAnnots[idx]
+        }
+    }
+
+    public func deleteTypesetAnnot(_ annot: TypesetAnnot) {
+        typesetAnnots.removeAll { $0.id == annot.id }
+        readerRepo?.saveTypesetAnnots(sha256: document.sha256, items: typesetAnnots)
+        if selectedTypesetAnnot?.id == annot.id {
+            selectedTypesetAnnot = nil
+        }
     }
 
     public func beginEraseSession() {
@@ -810,6 +1136,7 @@ public final class ReaderViewModel: ObservableObject {
     public func handleTapOnPage(pageIndex: Int, pdfPoint: Point2D) {
         cancelRecognition()
         cropCapture = nil
+        selectedTypesetAnnot = nil
         if let hit = hitTestAnnotation(pageIndex: pageIndex, point: pdfPoint) {
             selectedAnnot = hit
             textSelection = nil
@@ -823,6 +1150,7 @@ public final class ReaderViewModel: ObservableObject {
         cancelRecognition()
         guard rectPt.w >= 4, rectPt.h >= 4 else { return }
         selectedAnnot = nil
+        selectedTypesetAnnot = nil
         switch toolMode {
         case .square:
             let quad = QuadPt.fromRect(x0: rectPt.x, y0: rectPt.y, x1: rectPt.right, y1: rectPt.bottom)
@@ -855,7 +1183,7 @@ public final class ReaderViewModel: ObservableObject {
             } else {
                 textSelection = nil
             }
-        case .ink, .eraser:
+        case .ink, .eraser, .inkLasso:
             break
         }
     }
@@ -934,16 +1262,48 @@ public final class ReaderViewModel: ObservableObject {
         )
     }
 
-    public func highlightCurrentSelection() {
+    public func highlightCurrentSelection(colorOverride: AnnotColorPreset? = nil) {
         guard let sel = textSelection else { return }
-        _ = addAnnotation(pageIndex: sel.pageIndex, type: "Highlight", quads: sel.quads, contents: sel.text)
+        _ = addAnnotation(pageIndex: sel.pageIndex, type: "Highlight", quads: sel.quads, contents: sel.text, colorOverride: colorOverride)
         textSelection = nil
     }
 
-    public func underlineCurrentSelection(wavy: Bool = false) {
+    public func underlineCurrentSelection(wavy: Bool = false, colorOverride: AnnotColorPreset? = nil) {
         guard let sel = textSelection else { return }
-        _ = addAnnotation(pageIndex: sel.pageIndex, type: wavy ? "Squiggly" : "Underline", quads: sel.quads, contents: sel.text)
+        _ = addAnnotation(pageIndex: sel.pageIndex, type: wavy ? "Squiggly" : "Underline", quads: sel.quads, contents: sel.text, colorOverride: colorOverride)
         textSelection = nil
+    }
+
+    public func makeOriginalJumpLink(pageIndex: Int, yPt: Double? = nil) -> String {
+        if let yPt {
+            return "mud-jump://\(document.sha256)?page=\(pageIndex + 1)&y=\(Int(yPt.rounded()))"
+        }
+        return "mud-jump://\(document.sha256)?page=\(pageIndex + 1)"
+    }
+
+    public func copySelectionOriginalLink() {
+        guard let sel = textSelection else { return }
+        let link = makeOriginalJumpLink(pageIndex: sel.pageIndex, yPt: sel.boundingRect.y)
+        UIPasteboard.general.string = link
+        appState?.showToast("已复制原文链接（第 \(sel.pageIndex + 1) 页）")
+        textSelection = nil
+    }
+
+    public func markSelectionAsConceptDefinition() {
+        guard let sel = textSelection, let ws = appState?.workspaceRepo else { return }
+        let clean = sel.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let conceptName = String(clean.split(whereSeparator: { $0.isNewline }).first ?? Substring(clean)).prefix(40)
+        let def = ConceptDefinition(
+            name: String(conceptName),
+            page: sel.pageIndex,
+            rects: sel.quads.map(\.rect),
+            quote: clean,
+            mention: false
+        )
+        ws.upsertConceptDefinition(sha256: document.sha256, def: def)
+        textSelection = nil
+        appState?.showToast("已标为名词定义：\(conceptName)")
     }
 
     public func foldCurrentSelection() {
@@ -984,8 +1344,18 @@ public final class ReaderViewModel: ObservableObject {
         textSelection = nil
     }
 
-    public func sendSelectionToChat() {
+    public func sendSelectionToChat(newThread: Bool = false) {
         guard let sel = textSelection else { return }
+        if newThread, let ws = appState?.workspaceRepo {
+            let title = String(sel.text.prefix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = ws.createChatThread(
+                sha256: document.sha256,
+                title: title.isEmpty ? "第 \(sel.pageIndex + 1) 页对话" : title,
+                pageIndex: sel.pageIndex,
+                quote: sel.text
+            )
+            chatPanelReloadToken += 1
+        }
         pendingChatQuote = sel.text
         activeRightPanel = .chat
         textSelection = nil
@@ -998,10 +1368,96 @@ public final class ReaderViewModel: ObservableObject {
         textSelection = nil
     }
 
-    public func sendCropToChat() {
+    // MARK: - Selected Annot Quick Actions
+
+    public func copySelectedAnnot() {
+        guard let annot = selectedAnnot else { return }
+        if annot.isImageStamp, let assetId = annot.imageAssetId, let img = loadStampImage(assetId: assetId) {
+            UIPasteboard.general.image = img
+            appState?.showToast("已复制贴图")
+            return
+        }
+        let text = annot.contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty && !annot.isInk {
+            UIPasteboard.general.string = text
+            appState?.showToast("已复制批注文本")
+        } else if let q = annot.quads.first, let img = engine?.cropPageImage(at: annot.pageIndex, rectPt: q.rect, scale: 2.0) {
+            UIPasteboard.general.image = img
+            appState?.showToast("已复制批注截图")
+        }
+    }
+
+    public func sendSelectedAnnotToChat() {
+        guard let annot = selectedAnnot else { return }
+        if annot.isImageStamp, let assetId = annot.imageAssetId,
+           let img = loadStampImage(assetId: assetId), let png = img.pngData() {
+            pendingChatImageBase64 = png.base64EncodedString()
+        } else if !annot.isInk && !annot.contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingChatQuote = annot.contents
+        } else if let q = annot.quads.first,
+                  let img = engine?.cropPageImage(at: annot.pageIndex, rectPt: q.rect, scale: 2.0),
+                  let png = img.pngData() {
+            pendingChatImageBase64 = png.base64EncodedString()
+        }
+        activeRightPanel = .chat
+        selectedAnnot = nil
+    }
+
+    public func sendSelectedAnnotToNotes() {
+        guard let annot = selectedAnnot else { return }
+        if annot.isImageStamp, let assetId = annot.imageAssetId {
+            pendingNoteQuote = "![](mud-img://\(assetId))\n（第 \(annot.pageIndex + 1) 页贴图）"
+        } else if !annot.isInk && !annot.contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            pendingNoteQuote = annot.contents
+        } else if let q = annot.quads.first,
+                  let img = engine?.cropPageImage(at: annot.pageIndex, rectPt: q.rect, scale: 2.0),
+                  let png = img.pngData(),
+                  let ws = appState?.workspaceRepo {
+            let assetId = ws.saveNoteImage(
+                sha256: document.sha256,
+                mime: "image/png",
+                width: Int(img.size.width * img.scale),
+                height: Int(img.size.height * img.scale),
+                data: png
+            )
+            pendingNoteQuote = "![](mud-img://\(assetId))\n（第 \(annot.pageIndex + 1) 页批注）"
+        }
+        activeRightPanel = .notes
+        selectedAnnot = nil
+    }
+
+    // MARK: - Crop Marquee Actions
+
+    public func sendCropToChat(newThread: Bool = false) {
         guard let capture = cropCapture else { return }
+        if newThread, let ws = appState?.workspaceRepo {
+            _ = ws.createChatThread(
+                sha256: document.sha256,
+                title: "第 \(capture.pageIndex + 1) 页截图对话",
+                pageIndex: capture.pageIndex,
+                quote: ""
+            )
+            chatPanelReloadToken += 1
+        }
         pendingChatImageBase64 = capture.pngBase64
         activeRightPanel = .chat
+        cropCapture = nil
+    }
+
+    public func sendCropToNotes() {
+        guard let capture = cropCapture,
+              let pngData = capture.image.pngData(),
+              let ws = appState?.workspaceRepo else { return }
+        let assetId = ws.saveNoteImage(
+            sha256: document.sha256,
+            mime: "image/png",
+            width: Int(capture.image.size.width * capture.image.scale),
+            height: Int(capture.image.size.height * capture.image.scale),
+            data: pngData
+        )
+        let link = makeOriginalJumpLink(pageIndex: capture.pageIndex, yPt: capture.rectPt.y)
+        pendingNoteQuote = "![](mud-img://\(assetId))\n[第 \(capture.pageIndex + 1) 页](\(link))"
+        activeRightPanel = .notes
         cropCapture = nil
     }
 
@@ -1010,6 +1466,146 @@ public final class ReaderViewModel: ObservableObject {
         UIPasteboard.general.image = capture.image
         appState?.showToast("已复制区域截图")
         cropCapture = nil
+    }
+
+    public func copyCropOriginalLink() {
+        guard let capture = cropCapture else { return }
+        let link = makeOriginalJumpLink(pageIndex: capture.pageIndex, yPt: capture.rectPt.y)
+        UIPasteboard.general.string = link
+        appState?.showToast("已复制原文链接（第 \(capture.pageIndex + 1) 页）")
+        cropCapture = nil
+    }
+
+    public func markCropAsSquare(filled: Bool, colorOverride: AnnotColorPreset? = nil) {
+        guard let capture = cropCapture else { return }
+        let r = capture.rectPt
+        let quad = QuadPt.fromRect(x0: r.x, y0: r.y, x1: r.right, y1: r.bottom)
+        _ = addAnnotation(
+            pageIndex: capture.pageIndex,
+            type: "Square",
+            quads: [quad],
+            contents: "",
+            squareStyle: filled ? "fill" : "stroke",
+            colorOverride: colorOverride
+        )
+        cropCapture = nil
+    }
+
+    public func addCropAsStamp() {
+        guard let capture = cropCapture else { return }
+        _ = createStampAnnotation(pageIndex: capture.pageIndex, rectPt: capture.rectPt, image: capture.image)
+        cropCapture = nil
+    }
+
+    public func foldCurrentCrop() {
+        guard let capture = cropCapture else { return }
+        createFold(
+            startPage: capture.pageIndex,
+            startY: max(0, capture.rectPt.y),
+            endPage: capture.pageIndex,
+            endY: capture.rectPt.bottom,
+            collapsed: true
+        )
+        cropCapture = nil
+    }
+
+    public func insertBlankGapUnderCrop() {
+        guard let capture = cropCapture else { return }
+        createBlankGap(pageIndex: capture.pageIndex, yPt: capture.rectPt.bottom + 4, heightPt: 72, text: "")
+        cropCapture = nil
+    }
+
+    public func translateCurrentCrop() {
+        guard let capture = cropCapture, let settings = appState?.settings else { return }
+        let pageIndex = capture.pageIndex
+        let rect = capture.rectPt
+        let base64 = capture.pngBase64
+        cropCapture = nil
+        isBusyCropAction = true
+        appState?.showToast("正在翻译截图区域...", kind: "translate")
+        Task { [weak self] in
+            defer { self?.isBusyCropAction = false }
+            do {
+                let translated = try await LlmClient.streamTranslateImage(
+                    imageBase64: base64,
+                    settings: settings
+                )
+                guard let self, !translated.isEmpty else { return }
+                let fold = FoldMark(
+                    startPage: pageIndex,
+                    startY: rect.bottom + 4,
+                    endPage: pageIndex,
+                    endY: rect.bottom + 4,
+                    collapsed: false,
+                    blank: true,
+                    gapHeight: max(56, Double(translated.count) * 0.65),
+                    text: translated,
+                    boxX: rect.x,
+                    boxW: rect.w,
+                    blockBBox: [rect.x, rect.y, rect.right, rect.bottom]
+                )
+                self.folds.append(fold)
+                self.persistFolds()
+                self.appState?.showToast("截图翻译已插入页面", kind: "translate")
+            } catch {
+                self?.appState?.showToast("截图翻译失败：\(error.localizedDescription)", kind: "translate", isError: true)
+            }
+        }
+    }
+
+    public func addCropToImageOutline() {
+        guard let capture = cropCapture, let pngData = capture.image.pngData(), let repo = readerRepo else { return }
+        let imgId = UUID().uuidString.lowercased()
+        repo.saveOutlineImageBlob(
+            id: imgId,
+            sha256: document.sha256,
+            pageIndex: capture.pageIndex,
+            rect: capture.rectPt,
+            data: pngData
+        )
+        outlineImageCache[imgId] = capture.image
+        let node = OutlineNode(
+            title: "截图目录（第 \(capture.pageIndex + 1) 页）",
+            page: capture.pageIndex,
+            y: capture.rectPt.y,
+            uri: "mud-img:\(imgId)"
+        )
+        appendOutlineNode(node)
+        cropCapture = nil
+        appState?.showToast("已添加到截图目录", kind: "outline")
+    }
+
+    public func recognizeCropToTextOutline() {
+        guard let capture = cropCapture, let settings = appState?.settings else { return }
+        let pageIndex = capture.pageIndex
+        let yPt = capture.rectPt.y
+        let base64 = capture.pngBase64
+        cropCapture = nil
+        isBusyCropAction = true
+        appState?.showToast("正在识别截图标题...", kind: "outline")
+        Task { [weak self] in
+            defer { self?.isBusyCropAction = false }
+            do {
+                let prompt = settings.recognizePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "请只输出图片中的标题或核心文字（单行纯文本，不要任何解释、标点修饰或 Markdown）。"
+                    : settings.recognizePrompt
+                let recognized = try await LlmClient.streamTranslateImage(
+                    imageBase64: base64,
+                    prompt: prompt,
+                    settings: settings
+                )
+                guard let self else { return }
+                let firstLine = recognized
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty }) ?? "第 \(pageIndex + 1) 页"
+                let cleanTitle = String(firstLine.prefix(100))
+                self.appendOutlineNode(OutlineNode(title: cleanTitle, page: pageIndex, y: yPt))
+                self.appState?.showToast("已识别并加入目录：\(cleanTitle)", kind: "outline")
+            } catch {
+                self?.appState?.showToast("识别目录失败：\(error.localizedDescription)", kind: "outline", isError: true)
+            }
+        }
     }
 
     // MARK: - Folds & Translation Gaps
@@ -1063,7 +1659,47 @@ public final class ReaderViewModel: ObservableObject {
     public func deleteFold(at index: Int) {
         guard folds.indices.contains(index) else { return }
         folds.remove(at: index)
+        if editingFoldIndex == index { editingFoldIndex = nil }
         persistFolds()
+    }
+
+    public func updateFold(at index: Int, text: String, gapHeight: Double) {
+        guard folds.indices.contains(index) else { return }
+        folds[index].text = text
+        folds[index].gapHeight = max(28, gapHeight)
+        persistFolds()
+    }
+
+    public func retranslateFold(at index: Int) async {
+        guard folds.indices.contains(index), let settings = appState?.settings else { return }
+        let fold = folds[index]
+        do {
+            let translated: String
+            if let bbox = fold.blockBBox, bbox.count == 4,
+               let img = engine?.cropPageImage(
+                at: fold.endPage,
+                rectPt: RectPt(x: bbox[0], y: bbox[1], w: max(4, bbox[2] - bbox[0]), h: max(4, bbox[3] - bbox[1])),
+                scale: 2.0
+               ),
+               let png = img.pngData() {
+                translated = try await LlmClient.streamTranslateImage(
+                    imageBase64: png.base64EncodedString(),
+                    settings: settings
+                )
+            } else {
+                let fallbackText = fold.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (engine?.extractPagePlainText(at: fold.endPage) ?? "")
+                    : fold.text
+                guard !fallbackText.isEmpty else { return }
+                translated = try await LlmClient.translateText(settings: settings, sourceText: fallbackText, onDelta: { _ in })
+            }
+            guard folds.indices.contains(index), !translated.isEmpty else { return }
+            folds[index].text = translated
+            persistFolds()
+            appState?.showToast("已完成单块重译", kind: "translate")
+        } catch {
+            appState?.showToast("重译失败：\(error.localizedDescription)", kind: "translate", isError: true)
+        }
     }
 
     public func applyExternalFolds(_ updated: [FoldMark]) {
@@ -1075,12 +1711,581 @@ public final class ReaderViewModel: ObservableObject {
         readerRepo?.saveFolds(sha256: document.sha256, folds: folds)
     }
 
-    // MARK: - Outlines
+    // MARK: - Reflow (Original Page Markdown Reflow)
+
+    private func reflowDirURL() -> URL? {
+        guard let dataDir = appState?.dataDir else { return nil }
+        return dataDir
+            .appendingPathComponent("reflow", isDirectory: true)
+            .appendingPathComponent(document.sha256, isDirectory: true)
+    }
+
+    public func loadAllReflowDrafts() {
+        guard let dir = reflowDirURL(),
+              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        var loaded: [Int: ReflowPageDraft] = [:]
+        for file in files where file.pathExtension.lowercased() == "json" {
+            let stem = file.deletingPathExtension().lastPathComponent
+            guard let page = Int(stem),
+                  let data = try? Data(contentsOf: file),
+                  let raw = String(data: data, encoding: .utf8),
+                  let obj = MudJSON.parseDict(raw) else { continue }
+            let md = ((obj["markdown"] as? String) ?? (obj["content"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !md.isEmpty else { continue }
+            let visible = (obj["visible"] as? Bool) ?? true
+            loaded[page] = ReflowPageDraft(markdown: md, visible: visible)
+        }
+        reflowDrafts = loaded
+    }
+
+    private func saveReflowDraft(_ draft: ReflowPageDraft, page: Int) {
+        guard let dir = reflowDirURL() else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent("\(page).json")
+        let payload: [String: Any] = [
+            "markdown": draft.markdown,
+            "content": draft.markdown,
+            "visible": draft.visible,
+        ]
+        let json = MudJSON.encodeObject(payload)
+        try? json.data(using: .utf8)?.write(to: fileURL, options: .atomic)
+    }
+
+    public func toggleReflowVisible(page: Int, visible: Bool) {
+        guard var draft = reflowDrafts[page] else { return }
+        draft.visible = visible
+        reflowDrafts[page] = draft
+        saveReflowDraft(draft, page: page)
+    }
+
+    public func reflowPageWithModel(page: Int) async {
+        guard let eng = engine, let settings = appState?.settings, (0..<eng.pageCount).contains(page) else { return }
+        guard !reflowBusyPages.contains(page) else { return }
+        reflowBusyPages.insert(page)
+        defer { reflowBusyPages.remove(page) }
+
+        guard let rendered = eng.renderPage(at: page, scale: 2.0),
+              let pngData = rendered.pngData() else {
+            appState?.showToast("渲染第 \(page + 1) 页失败", isError: true)
+            return
+        }
+
+        appState?.showToast("正在重排第 \(page + 1) 页...", kind: "general")
+        do {
+            let prompt = settings.recognizePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? AppSettings.defaultRecognizePrompt
+                : settings.recognizePrompt
+            let md = try await LlmClient.streamTranslateImage(
+                imageBase64: pngData.base64EncodedString(),
+                prompt: prompt,
+                settings: settings
+            )
+            let cleaned = md.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                appState?.showToast("第 \(page + 1) 页未转写出内容", isError: true)
+                return
+            }
+            let draft = ReflowPageDraft(markdown: cleaned, visible: true)
+            reflowDrafts[page] = draft
+            saveReflowDraft(draft, page: page)
+            appState?.showToast("第 \(page + 1) 页重排完成", kind: "general")
+        } catch {
+            appState?.showToast("重排第 \(page + 1) 页失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    public func reflowChapter(pages: Range<Int>) {
+        Task { [weak self] in
+            guard let self else { return }
+            let clamped = max(0, pages.lowerBound)..<min(self.pageCount, pages.upperBound)
+            guard !clamped.isEmpty else { return }
+            for p in clamped.prefix(20) {
+                await self.reflowPageWithModel(page: p)
+            }
+        }
+    }
+
+    public func restoreChapterOriginalPages(pages: Range<Int>) {
+        let clamped = max(0, pages.lowerBound)..<min(pageCount, pages.upperBound)
+        var count = 0
+        for p in clamped where reflowDrafts[p]?.visible == true {
+            toggleReflowVisible(page: p, visible: false)
+            count += 1
+        }
+        if count > 0 {
+            appState?.showToast("已恢复本章 \(count) 页原页显示")
+        }
+    }
+
+    // MARK: - Cross-Panel Navigation & Document Info
+
+    public func openNoteById(_ noteId: String) {
+        if let ws = appState?.workspaceRepo {
+            let existingRaw = ws.getSettingRaw("mud.notes.ui")
+            var dict = MudJSON.parseDict(existingRaw)
+                ?? existingRaw.flatMap { MudJSON.parseDict(MudJSON.decodeSettingString($0)) }
+                ?? [:]
+            dict["selectedNoteId"] = noteId
+            ws.setSettingRaw("mud.notes.ui", value: MudJSON.encodeObject(dict))
+        }
+        notesPanelReloadToken += 1
+        activeRightPanel = .notes
+    }
+
+    public func openChatThreadById(_ threadId: String) {
+        if let ws = appState?.workspaceRepo {
+            let all = ws.listChatThreads(sha256: nil)
+            if let target = all.first(where: { $0.id == threadId }) {
+                ws.renameChatThread(id: target.id, title: target.title)
+            }
+        }
+        chatPanelReloadToken += 1
+        activeRightPanel = .chat
+    }
+
+    public func openDocumentAndThread(sha256: String, threadId: String) {
+        if sha256 == document.sha256 {
+            openChatThreadById(threadId)
+        } else {
+            if let ws = appState?.workspaceRepo {
+                let all = ws.listChatThreads(sha256: nil)
+                if let target = all.first(where: { $0.id == threadId }) {
+                    ws.renameChatThread(id: target.id, title: target.title)
+                }
+            }
+            appState?.openDocumentBySha(sha256)
+        }
+    }
+
+    public func buildDocumentInfo() -> DocumentInfoSummary {
+        let attrs = engine?.document.documentAttributes ?? [:]
+        func attrStr(_ key: PDFDocumentAttribute) -> String {
+            (attrs[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        let dateStr: String = {
+            if let d = attrs[PDFDocumentAttribute.creationDateAttribute] as? Date {
+                let df = DateFormatter()
+                df.dateFormat = "yyyy-MM-dd HH:mm"
+                return df.string(from: d)
+            }
+            return "—"
+        }()
+
+        // 轻量水印检测：抽样前 5 页检查高频重复跨页文本或 Watermark 注释
+        var watermarkHints: [String] = []
+        if let eng = engine {
+            let sampleN = min(5, eng.pageCount)
+            var watermarkAnnotCount = 0
+            var lineFreq: [String: Int] = [:]
+            for i in 0..<sampleN {
+                if let pdfPage = eng.document.page(at: i) {
+                    for ann in pdfPage.annotations where ann.type?.lowercased().contains("watermark") == true {
+                        watermarkAnnotCount += 1
+                    }
+                }
+                let lines = Set(
+                    eng.extractPagePlainText(at: i)
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { $0.count >= 4 && $0.count <= 48 }
+                )
+                for l in lines { lineFreq[l, default: 0] += 1 }
+            }
+            if watermarkAnnotCount > 0 {
+                watermarkHints.append("检测到 \(watermarkAnnotCount) 个 Watermark 注释")
+            }
+            if sampleN >= 3 {
+                let repeated = lineFreq.filter { $0.value == sampleN }.keys.sorted()
+                if let hit = repeated.first {
+                    watermarkHints.append("疑似页眉/水印重复文本：「\(hit.prefix(24))」")
+                }
+            }
+        }
+        let wmSummary = watermarkHints.isEmpty ? "未检测到明显水印特征" : watermarkHints.joined(separator: "；")
+
+        return DocumentInfoSummary(
+            fileName: document.fileURL.lastPathComponent,
+            pageCount: max(pageCount, document.pageCount),
+            fileSizeBytes: document.size,
+            sha256: document.sha256,
+            pdfTitle: attrStr(.titleAttribute).isEmpty ? document.title : attrStr(.titleAttribute),
+            pdfAuthor: attrStr(.authorAttribute).isEmpty ? "—" : attrStr(.authorAttribute),
+            pdfSubject: attrStr(.subjectAttribute).isEmpty ? "—" : attrStr(.subjectAttribute),
+            pdfCreator: attrStr(.creatorAttribute).isEmpty ? "—" : attrStr(.creatorAttribute),
+            pdfProducer: attrStr(.producerAttribute).isEmpty ? "—" : attrStr(.producerAttribute),
+            creationDateText: dateStr,
+            watermarkSummary: wmSummary
+        )
+    }
+
+    // MARK: - Outlines (with Undo / Redo & Full GPUI Operations)
+
+    private func pushOutlineUndoSnapshot() {
+        outlineUndoStack.append(activeOutlineNodes)
+        if outlineUndoStack.count > maxUndoDepth {
+            outlineUndoStack.removeFirst(outlineUndoStack.count - maxUndoDepth)
+        }
+        outlineRedoStack.removeAll()
+        syncOutlineUndoFlags()
+    }
+
+    private func syncOutlineUndoFlags() {
+        canUndoOutline = !outlineUndoStack.isEmpty
+        canRedoOutline = !outlineRedoStack.isEmpty
+    }
+
+    private func ensureEditableOutlineSetIndex() -> Int? {
+        if let activeId = activeOutlineSetId,
+           let idx = outlineSets.firstIndex(where: { $0.id == activeId }) {
+            return idx
+        }
+        let created = createOutlineSet(name: "自定义目录", copyCurrent: !builtinOutline.isEmpty)
+        return outlineSets.firstIndex(where: { $0.id == created.id })
+    }
+
+    private func mutateActiveOutline(_ transform: (inout [OutlineNode]) -> Bool) {
+        var nodes = activeOutlineNodes
+        let snapshot = nodes
+        guard transform(&nodes) else { return }
+        outlineUndoStack.append(snapshot)
+        if outlineUndoStack.count > maxUndoDepth {
+            outlineUndoStack.removeFirst(outlineUndoStack.count - maxUndoDepth)
+        }
+        outlineRedoStack.removeAll()
+        syncOutlineUndoFlags()
+        guard let idx = ensureEditableOutlineSetIndex() else { return }
+        outlineSets[idx].items = nodes
+        outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+    }
+
+    public func undoOutline() {
+        guard let prev = outlineUndoStack.popLast(),
+              let idx = ensureEditableOutlineSetIndex() else { return }
+        outlineRedoStack.append(outlineSets[idx].items)
+        outlineSets[idx].items = prev
+        outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        syncOutlineUndoFlags()
+    }
+
+    public func redoOutline() {
+        guard let next = outlineRedoStack.popLast(),
+              let idx = ensureEditableOutlineSetIndex() else { return }
+        outlineUndoStack.append(outlineSets[idx].items)
+        outlineSets[idx].items = next
+        outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        syncOutlineUndoFlags()
+    }
 
     public func selectOutlineSet(_ setId: String?) {
         activeOutlineSetId = setId
+        outlineUndoStack.removeAll()
+        outlineRedoStack.removeAll()
+        syncOutlineUndoFlags()
         session.outlineSetId = setId
         scheduleSessionSave()
+    }
+
+    public func renameOutlineSet(id: String, newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let idx = outlineSets.firstIndex(where: { $0.id == id }) else { return }
+        outlineSets[idx].name = clean
+        outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        appState?.showToast("已重命名目录方案", kind: "outline")
+    }
+
+    public func expandAllOutlineNodes() {
+        setAllOutlineOpen(true)
+    }
+
+    public func collapseAllOutlineNodes() {
+        setAllOutlineOpen(false)
+    }
+
+    private func setAllOutlineOpen(_ open: Bool) {
+        func apply(_ nodes: [OutlineNode]) -> [OutlineNode] {
+            nodes.map { n in
+                var copy = n
+                if !copy.children.isEmpty {
+                    copy.open = open
+                    copy.children = apply(copy.children)
+                }
+                return copy
+            }
+        }
+        if let activeId = activeOutlineSetId,
+           let idx = outlineSets.firstIndex(where: { $0.id == activeId }) {
+            outlineSets[idx].items = apply(outlineSets[idx].items)
+            readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        } else {
+            builtinOutline = apply(builtinOutline)
+        }
+    }
+
+    public func loadOutlineImage(uri: String?) -> UIImage? {
+        guard let uri, uri.hasPrefix("mud-img:") else { return nil }
+        let id = String(uri.dropFirst("mud-img:".count))
+        if let cached = outlineImageCache[id] { return cached }
+        guard let data = readerRepo?.loadOutlineImageBlob(id: id),
+              let img = UIImage(data: data) else { return nil }
+        outlineImageCache[id] = img
+        return img
+    }
+
+    public func moveOutlineNodeUp(nodeId: String) {
+        mutateActiveOutline { Self.moveNode(id: nodeId, delta: -1, in: &$0) }
+    }
+
+    public func moveOutlineNodeDown(nodeId: String) {
+        mutateActiveOutline { Self.moveNode(id: nodeId, delta: 1, in: &$0) }
+    }
+
+    public func indentOutlineNode(nodeId: String) {
+        mutateActiveOutline { Self.indentNode(id: nodeId, in: &$0) }
+    }
+
+    public func outdentOutlineNode(nodeId: String) {
+        mutateActiveOutline { Self.outdentNode(id: nodeId, in: &$0) }
+    }
+
+    public func setOutlineNodeToCurrentPage(nodeId: String) {
+        let targetPage = currentPage
+        mutateActiveOutline { Self.updateNodePage(id: nodeId, page: targetPage, in: &$0) }
+        appState?.showToast("已设为第 \(targetPage + 1) 页", kind: "outline")
+    }
+
+    public func copyOutlineSubtree(nodeId: String) {
+        guard let node = Self.findNode(id: nodeId, in: activeOutlineNodes) else { return }
+        func render(_ n: OutlineNode, depth: Int) -> [String] {
+            let prefix = String(repeating: "  ", count: depth)
+            var lines = ["\(prefix)- \(n.title) (p.\(n.page + 1))"]
+            for c in n.children {
+                lines.append(contentsOf: render(c, depth: depth + 1))
+            }
+            return lines
+        }
+        UIPasteboard.general.string = render(node, depth: 0).joined(separator: "\n")
+        appState?.showToast("已复制目录子树", kind: "outline")
+    }
+
+    public func outlineChapterPageRange(for nodeId: String) -> Range<Int> {
+        var flat: [OutlineNode] = []
+        func flatten(_ list: [OutlineNode]) {
+            for n in list {
+                flat.append(n)
+                flatten(n.children)
+            }
+        }
+        flatten(activeOutlineNodes)
+        guard let idx = flat.firstIndex(where: { $0.id == nodeId }) else {
+            return currentPage..<min(max(pageCount, 1), currentPage + 1)
+        }
+        let start = clampPage(flat[idx].page)
+        var end = max(pageCount, start + 1)
+        if idx + 1 < flat.count {
+            for next in flat[(idx + 1)...] {
+                if next.page > start {
+                    end = min(end, next.page)
+                    break
+                }
+            }
+        }
+        return start..<max(start + 1, end)
+    }
+
+    public func annotationCount(in range: Range<Int>) -> Int {
+        let aCount = annotations.filter { range.contains($0.pageIndex) }.count
+        let tCount = typesetAnnots.filter { range.contains($0.pageIndex) }.count
+        return aCount + tCount
+    }
+
+    public func generateSubOutline(for node: OutlineNode) async {
+        guard !isGeneratingOutline, let settings = appState?.settings, let pdfEngine = engine else { return }
+        let range = outlineChapterPageRange(for: node.id)
+        let pages = Array(range.prefix(16))
+        guard !pages.isEmpty else { return }
+        isGeneratingOutline = true
+        outlineError = nil
+        defer { isGeneratingOutline = false }
+
+        let repo = readerRepo
+        let sha = document.sha256
+        let sampled: [(page: Int, text: String)] = await Task.detached(priority: .userInitiated) {
+            var collected: [(page: Int, text: String)] = []
+            for p in pages {
+                var text = pdfEngine.extractPagePlainText(at: p).trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty, let ocr = repo?.loadOcrPageText(sha256: sha, pageIndex: p) {
+                    text = ocr.lines.map { $0.text }.joined(separator: "\n")
+                }
+                if !text.isEmpty { collected.append((page: p, text: text)) }
+            }
+            return collected
+        }.value
+
+        guard !sampled.isEmpty else {
+            appState?.showToast("该章节未提取到文本", kind: "outline", isError: true)
+            return
+        }
+        do {
+            let subNodes = try await LlmClient.generateOutline(settings: settings, sampledPages: sampled)
+            mutateActiveOutline { nodes in
+                Self.appendChildren(subNodes, toNodeId: node.id, in: &nodes)
+            }
+            appState?.showToast("已为「\(node.title)」生成 \(subNodes.count) 条子目录", kind: "outline")
+        } catch {
+            appState?.showToast("生成子目录失败：\(error.localizedDescription)", kind: "outline", isError: true)
+        }
+    }
+
+    public func extractConceptsForChapter(node: OutlineNode) async {
+        guard let settings = appState?.settings, let pdfEngine = engine, let ws = appState?.workspaceRepo else { return }
+        let range = outlineChapterPageRange(for: node.id)
+        let pages = Array(range.prefix(10))
+        guard !pages.isEmpty else { return }
+        appState?.showToast("正在提取「\(node.title)」名词...", kind: "general")
+        var totalDefs = 0
+        for p in pages {
+            var text = pdfEngine.extractPagePlainText(at: p).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty, let ocr = readerRepo?.loadOcrPageText(sha256: document.sha256, pageIndex: p) {
+                text = ocr.lines.map { $0.text }.joined(separator: "\n")
+            }
+            guard !text.isEmpty else { continue }
+            if let extracted = try? await LlmClient.extractConcepts(settings: settings, pageIndex: p, pageText: text) {
+                for def in extracted.definitions {
+                    ws.upsertConceptDefinition(sha256: document.sha256, def: def)
+                    totalDefs += 1
+                }
+                for rel in extracted.relations {
+                    ws.upsertConceptRelation(sha256: document.sha256, rel: rel)
+                }
+            }
+        }
+        appState?.showToast("已为「\(node.title)」提取 \(totalDefs) 个名词", kind: "general")
+    }
+
+    public func generateOutlineFromTitleBlocks() {
+        guard let repo = readerRepo, pageCount > 0 else { return }
+        var nodes: [OutlineNode] = []
+        for p in 0..<pageCount {
+            let blocks = layoutBlocksByPage[p] ?? repo.loadPageLayoutBlocks(sha256: document.sha256, pageIndex: p)
+            for b in blocks where b.category.contains("title") || b.category.contains("heading") {
+                let clean = b.text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                nodes.append(OutlineNode(title: String(clean.prefix(100)), page: p, y: b.bbox.y))
+            }
+        }
+        guard !nodes.isEmpty else {
+            appState?.showToast("未在版面缓存中找到标题块", kind: "outline", isError: true)
+            return
+        }
+        let created = createOutlineSet(name: "标题块目录（\(nodes.count)）", copyCurrent: false)
+        if let idx = outlineSets.firstIndex(where: { $0.id == created.id }) {
+            outlineSets[idx].items = nodes
+            readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        }
+        appState?.showToast("已按标题块生成 \(nodes.count) 条目录", kind: "outline")
+    }
+
+    public func generateOutlineFromTranslatedTitles() {
+        var nodes: [OutlineNode] = []
+        for fold in folds where fold.blank {
+            let trimmed = fold.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let firstLine = trimmed.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if firstLine.hasPrefix("#") || (firstLine.count <= 48 && trimmed.count <= 60) {
+                let clean = firstLine.trimmingCharacters(in: CharacterSet(charactersIn: "# ").union(.whitespaces))
+                guard !clean.isEmpty else { continue }
+                nodes.append(OutlineNode(title: String(clean.prefix(100)), page: fold.endPage, y: fold.endY))
+            }
+        }
+        guard !nodes.isEmpty else {
+            appState?.showToast("未在译文块中找到标题", kind: "outline", isError: true)
+            return
+        }
+        let created = createOutlineSet(name: "译文标题目录（\(nodes.count)）", copyCurrent: false)
+        if let idx = outlineSets.firstIndex(where: { $0.id == created.id }) {
+            outlineSets[idx].items = nodes
+            readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        }
+        appState?.showToast("已按译文标题生成 \(nodes.count) 条目录", kind: "outline")
+    }
+
+    private static func findNode(id: String, in nodes: [OutlineNode]) -> OutlineNode? {
+        for n in nodes {
+            if n.id == id { return n }
+            if let hit = findNode(id: id, in: n.children) { return hit }
+        }
+        return nil
+    }
+
+    private static func moveNode(id: String, delta: Int, in nodes: inout [OutlineNode]) -> Bool {
+        if let idx = nodes.firstIndex(where: { $0.id == id }) {
+            let target = idx + delta
+            guard nodes.indices.contains(target) else { return false }
+            nodes.swapAt(idx, target)
+            return true
+        }
+        for i in nodes.indices {
+            if moveNode(id: id, delta: delta, in: &nodes[i].children) { return true }
+        }
+        return false
+    }
+
+    private static func indentNode(id: String, in nodes: inout [OutlineNode]) -> Bool {
+        if let idx = nodes.firstIndex(where: { $0.id == id }) {
+            guard idx > 0 else { return false }
+            let item = nodes.remove(at: idx)
+            nodes[idx - 1].children.append(item)
+            nodes[idx - 1].open = true
+            return true
+        }
+        for i in nodes.indices {
+            if indentNode(id: id, in: &nodes[i].children) { return true }
+        }
+        return false
+    }
+
+    private static func outdentNode(id: String, in nodes: inout [OutlineNode]) -> Bool {
+        for i in nodes.indices {
+            if let childIdx = nodes[i].children.firstIndex(where: { $0.id == id }) {
+                let item = nodes[i].children.remove(at: childIdx)
+                nodes.insert(item, at: i + 1)
+                return true
+            }
+            if outdentNode(id: id, in: &nodes[i].children) { return true }
+        }
+        return false
+    }
+
+    private static func updateNodePage(id: String, page: Int, in nodes: inout [OutlineNode]) -> Bool {
+        for i in nodes.indices {
+            if nodes[i].id == id {
+                nodes[i].page = page
+                nodes[i].y = nil
+                return true
+            }
+            if updateNodePage(id: id, page: page, in: &nodes[i].children) { return true }
+        }
+        return false
+    }
+
+    private static func appendChildren(_ children: [OutlineNode], toNodeId id: String, in nodes: inout [OutlineNode]) -> Bool {
+        for i in nodes.indices {
+            if nodes[i].id == id {
+                nodes[i].children.append(contentsOf: children)
+                nodes[i].open = true
+                return true
+            }
+            if appendChildren(children, toNodeId: id, in: &nodes[i].children) { return true }
+        }
+        return false
     }
 
     @discardableResult
@@ -1125,41 +2330,29 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     private func appendOutlineNode(_ newNode: OutlineNode) {
-
-        let targetId: String
-        if let activeId = activeOutlineSetId,
-           outlineSets.contains(where: { $0.id == activeId }) {
-            targetId = activeId
-        } else {
-            let created = createOutlineSet(name: "自定义目录", copyCurrent: !builtinOutline.isEmpty)
-            targetId = created.id
-        }
-
-        if let idx = outlineSets.firstIndex(where: { $0.id == targetId }) {
-            outlineSets[idx].items.append(newNode)
-            outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-            readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        mutateActiveOutline { nodes in
+            nodes.append(newNode)
+            return true
         }
     }
 
     func applyOutlineEdit(_ edit: OutlineEdit, title: String, page: Int) -> Bool {
         guard edit.setID == activeOutlineSetId, (0..<pageCount).contains(page) else { return false }
-        var nodes = activeOutlineNodes
-        guard edit.apply(to: &nodes, title: title, page: page) else { return false }
-        let id = activeOutlineSetId ?? createOutlineSet(name: "自定义目录").id
-        guard let index = outlineSets.firstIndex(where: { $0.id == id }) else { return false }
-        outlineSets[index].items = nodes
-        outlineSets[index].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[index])
-        return true
+        var applied = false
+        mutateActiveOutline { nodes in
+            applied = edit.apply(to: &nodes, title: title, page: page)
+            return applied
+        }
+        return applied
     }
 
     public func deleteOutlineNode(nodeId: String) {
-        guard let activeId = activeOutlineSetId,
-              let idx = outlineSets.firstIndex(where: { $0.id == activeId }) else { return }
-        outlineSets[idx].items = Self.removingOutlineNode(id: nodeId, from: outlineSets[idx].items)
-        outlineSets[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        readerRepo?.saveOutlineSet(sha256: document.sha256, set: outlineSets[idx])
+        mutateActiveOutline { nodes in
+            let next = Self.removingOutlineNode(id: nodeId, from: nodes)
+            guard next != nodes else { return false }
+            nodes = next
+            return true
+        }
     }
 
     public func toggleOutlineNodeOpen(nodeId: String) {
@@ -1262,7 +2455,28 @@ public final class ReaderViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Search (In-Doc & Cross-Doc + OCR)
+    // MARK: - Search (In-Doc & Cross-Doc + OCR + History + Tag Filter)
+
+    private func recordSearchHistory(_ query: String) {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        var next = searchHistory.filter { $0 != clean }
+        next.insert(clean, at: 0)
+        if next.count > 12 { next = Array(next.prefix(12)) }
+        searchHistory = next
+        UserDefaults.standard.set(next, forKey: Self.searchHistoryKey)
+    }
+
+    public func clearSearchHistory() {
+        searchHistory = []
+        UserDefaults.standard.removeObject(forKey: Self.searchHistoryKey)
+    }
+
+    public func cancelSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        isSearching = false
+    }
 
     public func runInDocSearch(_ rawQuery: String) {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1274,6 +2488,7 @@ public final class ReaderViewModel: ObservableObject {
             isSearching = false
             return
         }
+        recordSearchHistory(query)
         guard let pdfEngine = engine, let repo = readerRepo else { return }
         let sha = document.sha256
         isSearching = true
@@ -1321,7 +2536,7 @@ public final class ReaderViewModel: ObservableObject {
         }
     }
 
-    public func runCrossDocSearch(_ rawQuery: String, documents: [LibraryDoc]) {
+    public func runCrossDocSearch(_ rawQuery: String, documents: [LibraryDoc], requiredTags: Set<String> = []) {
         let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         searchQuery = rawQuery
         searchTask?.cancel()
@@ -1330,13 +2545,23 @@ public final class ReaderViewModel: ObservableObject {
             isSearching = false
             return
         }
+        recordSearchHistory(query)
         guard let repo = readerRepo else { return }
+        let filteredDocs: [LibraryDoc]
+        if requiredTags.isEmpty {
+            filteredDocs = documents
+        } else {
+            filteredDocs = documents.filter { doc in
+                let docTags = Set(doc.tags)
+                return requiredTags.isSubset(of: docTags)
+            }
+        }
         isSearching = true
 
         searchTask = Task { [weak self] in
             let hits: [GlobalSearchHit] = await Task.detached(priority: .userInitiated) {
                 var combined: [GlobalSearchHit] = []
-                for doc in documents {
+                for doc in filteredDocs {
                     if Task.isCancelled || combined.count >= 200 { break }
                     var seenPages = Set<Int>()
                     if let docEngine = PdfEngine(url: doc.fileURL) {

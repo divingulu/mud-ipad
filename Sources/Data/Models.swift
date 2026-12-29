@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 public struct LibraryDoc: Identifiable, Hashable {
     public var id: String { src }
@@ -156,6 +157,23 @@ public struct AnnotColorPreset: Identifiable, Hashable {
         let g = rgb.count > 1 ? min(max(rgb[1], 0), 1) : 0.92
         let b = rgb.count > 2 ? min(max(rgb[2], 0), 1) : 0.35
         return Color(red: r, green: g, blue: b)
+    }
+
+    public var hexString: String {
+        let r = Int(((rgb.count > 0 ? min(max(rgb[0], 0), 1) : 1.0) * 255.0).rounded())
+        let g = Int(((rgb.count > 1 ? min(max(rgb[1], 0), 1) : 0.92) * 255.0).rounded())
+        let b = Int(((rgb.count > 2 ? min(max(rgb[2], 0), 1) : 0.35) * 255.0).rounded())
+        return String(format: "#%02X%02X%02X", r, g, b)
+    }
+
+    public static func rgbFromHex(_ raw: String) -> [Double]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hex = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        guard hex.count == 6, let val = UInt32(hex, radix: 16) else { return nil }
+        let r = Double((val >> 16) & 0xFF) / 255.0
+        let g = Double((val >> 8) & 0xFF) / 255.0
+        let b = Double(val & 0xFF) / 255.0
+        return [r, g, b]
     }
 }
 
@@ -579,40 +597,170 @@ public struct GlobalSearchHit: Identifiable, Hashable {
     public var isOcr: Bool
 }
 
+public struct DictState: Equatable {
+    public var fontDelta: Double
+    public var mode: String // "title" | "fulltext"
+    public var scope: String // "all" | "mdx" | "zim"
+    public var current: String
+    public var history: [String]
+    public var position: Int?
+
+    public init(
+        fontDelta: Double = 0,
+        mode: String = "title",
+        scope: String = "all",
+        current: String = "",
+        history: [String] = [],
+        position: Int? = nil
+    ) {
+        self.fontDelta = fontDelta
+        self.mode = mode
+        self.scope = scope
+        self.current = current
+        self.history = history
+        self.position = position
+    }
+}
+
+public struct SettingOptionItem: Identifiable, Hashable {
+    public let id: String
+    public let label: String
+    public var key: String { id }
+
+    public init(id: String, label: String) {
+        self.id = id
+        self.label = label
+    }
+}
+
 public struct AppSettings: Equatable {
-    public var colorMode: String = "light" // light | dark | paper
+    public static let defaultExplainPrompt = "解释"
+    public static let defaultRecognizePrompt = "你是文档 OCR。逐字转写图片中的全部文字，保持原语言和阅读顺序；行内公式写成 $...$，独立公式写成 $$...$$（LaTeX）；表格用 Markdown。只输出转写结果，不要解释、翻译或添加任何说明。"
+    public static let defaultNotesTitlePrompt = "你在帮用户整理读书笔记。请根据笔记正文写一个简洁、具体的中文标题：不超过 18 个字，直接输出标题本身，不要引号、书名号、句号，不要「标题：」「总结：」这类前缀，不要换行，不要解释。"
+
+    public static let allToastKinds: [SettingOptionItem] = [
+        SettingOptionItem(id: "fold", label: "折叠与空白"),
+        SettingOptionItem(id: "translate", label: "翻译"),
+        SettingOptionItem(id: "annot", label: "注释"),
+        SettingOptionItem(id: "outline", label: "目录"),
+        SettingOptionItem(id: "analysis", label: "版面分析"),
+        SettingOptionItem(id: "chat", label: "对话"),
+        SettingOptionItem(id: "models", label: "模型"),
+        SettingOptionItem(id: "general", label: "其他操作"),
+    ]
+
+    public static let defaultToastKinds: [String: Bool] = [
+        "fold": false,
+        "translate": true,
+        "annot": true,
+        "outline": true,
+        "analysis": true,
+        "chat": true,
+        "models": true,
+        "general": true,
+    ]
+
+    public static let allTranslateBlockTypes: [SettingOptionItem] = [
+        SettingOptionItem(id: "text", label: "正文 Text"),
+        SettingOptionItem(id: "title", label: "标题 Title"),
+        SettingOptionItem(id: "abstract", label: "摘要 Abstract"),
+        SettingOptionItem(id: "list", label: "列表 List"),
+        SettingOptionItem(id: "index", label: "目录项 Index"),
+        SettingOptionItem(id: "ref_text", label: "参考文献 Ref"),
+        SettingOptionItem(id: "image_caption", label: "图注 Fig"),
+        SettingOptionItem(id: "chart_caption", label: "图表注 Chart"),
+        SettingOptionItem(id: "table_caption", label: "表注 Table"),
+        SettingOptionItem(id: "image_footnote", label: "图脚注 Fig note"),
+        SettingOptionItem(id: "table_footnote", label: "表脚注 Table note"),
+        SettingOptionItem(id: "vision_footnote", label: "视觉脚注 Vision"),
+        SettingOptionItem(id: "page_footnote", label: "脚注 Footnote"),
+        SettingOptionItem(id: "header", label: "页眉 Header"),
+        SettingOptionItem(id: "footer", label: "页脚 Footer"),
+        SettingOptionItem(id: "page_number", label: "页码 Pageno"),
+    ]
+
+    // 主题三轴
+    public var colorMode: String = "light" // auto | light | dark
+    public var uiPalette: String = "default" // default | paper
+    public var themeColor: String = "geekblue"
+
+    // PDF 与阅读外观
     public var pdfInverted: Bool = false
     public var pdfPaperTint: Bool = false
     public var imageInverted: Bool = false
-    public var pdfBrightness: Double = 1.0
-    public var pageGapPt: Int = 12
+    public var pdfBrightness: Double = 1.0 // 0.50...1.00 (50%...100%)
+    public var pageGapPt: Int = 12 // 0...160
+
+    // 引用条与跳转余量
     public var referenceBarLeft: Bool = true
     public var referenceBarRight: Bool = true
     public var notesReadonly: Bool = false
     public var notesRefsVisible: Bool = true
     public var chatRefsVisible: Bool = true
-    public var layoutBoxesVisible: Bool = false
+    public var referenceJumpMarginX: Int = 5 // 0...100
+    public var referenceJumpMarginY: Int = 20 // 0...100
+
+    // 版面分析与版面框细分
+    public var layoutBoxesVisible: Bool = false // mud.mineru.boxes (兼容回退 mud.layoutBoxesVisible)
+    public var mineruLines: Bool = true // mud.mineru.lines
+    public var charBoxes: Bool = false // mud.charBoxes
+    public var craftBoxes: Bool = false // mud.craftBoxes
+    public var selLayoutColor: Bool = false // mud.selLayoutColor
+    public var marqueeLayoutColor: Bool = false // mud.marqueeLayoutColor
+    public var outlineButton: Bool = true // mud.outlineButton
+    public var marqueeAlpha: Int = 10 // mud.marqueeAlpha (1...60)
+
+    // 译文与折叠线
     public var translateVisible: Bool = true
-    public var foldLinesVisible: Bool = false
+    public var foldLinesVisible: Bool = true // mud.fold.lines (默认 true 对齐 GPUI)
     public var translateFoldLinesVisible: Bool = false
     public var textSource: String = "auto" // auto | native | mineru
     public var protectFormulas: Bool = true
+    public var translateMode: String = "image" // image | text
+    public var translateBlockTypes: [String] = ["text"]
+
+    // 通知开关
+    public var toastKinds: [String: Bool] = AppSettings.defaultToastKinds
+
+    // API 与模型
     public var apiBaseUrl: String = "https://api.deepseek.com/v1"
     public var apiKey: String = ""
     public var chatModel: String = "deepseek-chat"
     public var chatReasoning: String = "off" // off | low | medium | high
     public var translateModel: String = "deepseek-chat"
+    public var outlineModel: String = ""
+    public var titleModel: String = ""
+    public var conceptsModel: String = ""
+    public var recognizeModel: String = ""
     public var translateTargetLang: String = "中文"
+
+    // 提示词
     public var translatePrompt: String = ""
     public var chatSystemPrompt: String = ""
-    public var chatExplainPrompt: String = "请解释这段内容。"
-    public var notesTitlePrompt: String = "请根据以下笔记内容生成一个简短的中文标题（不超过16字，只输出标题本身）："
+    public var chatExplainPrompt: String = AppSettings.defaultExplainPrompt
+    public var recognizePrompt: String = ""
+    public var notesTitlePrompt: String = AppSettings.defaultNotesTitlePrompt
+
+    // 批注、手写与对话
     public var defaultAnnotColorId: Int = 1
     public var stylusOnlyInk: Bool = true
     public var inkWidthPt: Double = 2.0
     public var chatAutoScroll: String = "top" // off | top | follow
+    public var settingsTab: String = "reading" // reading | annot | analyze | translate | chat | data
 
     public init() {}
+
+    public func isToastEnabled(_ kind: String) -> Bool {
+        if let explicit = toastKinds[kind] {
+            return explicit
+        }
+        return kind != "fold"
+    }
+
+    public func effectiveModel(for taskOverride: String) -> String {
+        let trimmed = taskOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? chatModel : trimmed
+    }
 }
 
 public enum MudJSON {

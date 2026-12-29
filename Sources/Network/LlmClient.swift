@@ -33,6 +33,16 @@ public enum LlmError: LocalizedError {
 
 /// 原生 OpenAI / DeepSeek 兼容 HTTP + SSE 流式客户端。
 public enum LlmClient {
+    /// 分任务模型选取辅助方法：优先使用任务覆盖模型，为空时回退到 fallback（若均为空则回退 `deepseek-chat`）。
+    public static func resolveModel(override: String, fallback: String) -> String {
+        let cleanOverride = override.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanOverride.isEmpty {
+            return cleanOverride
+        }
+        let cleanFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanFallback.isEmpty ? "deepseek-chat" : cleanFallback
+    }
+
     public static func parseSseLine(_ line: String) -> StreamChunk? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("data:") else { return nil }
@@ -90,9 +100,10 @@ public enum LlmClient {
                     contentArr.append(["type": "text", "text": textBody])
                 }
                 for img in images {
+                    let dataUri = normalizeImageDataURI(img)
                     contentArr.append([
                         "type": "image_url",
-                        "image_url": ["url": "data:image/png;base64,\(img)"],
+                        "image_url": ["url": dataUri],
                     ])
                 }
                 messages.append(["role": msg.role, "content": contentArr])
@@ -103,7 +114,7 @@ public enum LlmClient {
         return try await streamCompletion(
             baseUrl: settings.apiBaseUrl,
             apiKey: settings.apiKey,
-            model: settings.chatModel,
+            model: resolveModel(override: settings.chatModel, fallback: "deepseek-chat"),
             messages: messages,
             reasoningEffort: settings.chatReasoning,
             onDelta: onDelta
@@ -139,7 +150,7 @@ public enum LlmClient {
         let result = try await streamCompletion(
             baseUrl: settings.apiBaseUrl,
             apiKey: settings.apiKey,
-            model: settings.translateModel.isEmpty ? settings.chatModel : settings.translateModel,
+            model: resolveModel(override: settings.translateModel, fallback: settings.chatModel),
             messages: messages,
             reasoningEffort: "off",
             onDelta: { chunk in
@@ -150,6 +161,56 @@ public enum LlmClient {
         )
         return FormulaProtector.restore(result.text, tokens: protected.tokens)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 图片选区 / 扫描页视觉直译（OpenAI Vision multimodal `image_url` data URI）。
+    public static func streamTranslateImage(
+        imageBase64: String,
+        targetLang: String? = nil,
+        prompt: String? = nil,
+        settings: AppSettings,
+        onDelta: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> String {
+        guard !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LlmError.missingApiKey
+        }
+        let resolvedLang = (targetLang ?? settings.translateTargetLang)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLang = resolvedLang.isEmpty ? "中文" : resolvedLang
+        let customPrompt = (prompt ?? settings.translatePrompt)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let instruction: String
+        if !customPrompt.isEmpty {
+            instruction = customPrompt
+        } else {
+            instruction = "你是严谨的学术文献视觉翻译助手。请直接阅读图片中的全部文字与公式，按原有阅读顺序精准、流畅地翻译为\(effectiveLang)。数学公式请使用 LaTeX（$...$ 或 $$...$$）保留，表格使用 Markdown；只输出译文本身，不要添加额外说明。"
+        }
+
+        let dataUri = normalizeImageDataURI(imageBase64)
+        let userContent: [[String: Any]] = [
+            ["type": "text", "text": instruction],
+            [
+                "type": "image_url",
+                "image_url": ["url": dataUri],
+            ],
+        ]
+        let messages: [[String: Any]] = [
+            ["role": "user", "content": userContent],
+        ]
+        let model = resolveModel(override: settings.translateModel, fallback: settings.chatModel)
+        let result = try await streamCompletion(
+            baseUrl: settings.apiBaseUrl,
+            apiKey: settings.apiKey,
+            model: model,
+            messages: messages,
+            reasoningEffort: "off",
+            onDelta: { chunk in
+                if !chunk.textDelta.isEmpty {
+                    onDelta(chunk.textDelta)
+                }
+            }
+        )
+        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func generateNoteTitle(settings: AppSettings, contentMd: String) async throws -> String {
@@ -163,7 +224,7 @@ public enum LlmClient {
         let (text, _) = try await streamCompletion(
             baseUrl: settings.apiBaseUrl,
             apiKey: settings.apiKey,
-            model: settings.chatModel,
+            model: resolveModel(override: settings.titleModel, fallback: settings.chatModel),
             messages: messages,
             reasoningEffort: "off",
             onDelta: { _ in }
@@ -189,7 +250,7 @@ public enum LlmClient {
         let (raw, _) = try await streamCompletion(
             baseUrl: settings.apiBaseUrl,
             apiKey: settings.apiKey,
-            model: settings.chatModel,
+            model: resolveModel(override: settings.outlineModel, fallback: settings.chatModel),
             messages: messages,
             reasoningEffort: "off",
             onDelta: { _ in }
@@ -217,7 +278,7 @@ public enum LlmClient {
         let (raw, _) = try await streamCompletion(
             baseUrl: settings.apiBaseUrl,
             apiKey: settings.apiKey,
-            model: settings.chatModel,
+            model: resolveModel(override: settings.conceptsModel, fallback: settings.chatModel),
             messages: messages,
             reasoningEffort: "off",
             onDelta: { _ in }
@@ -249,6 +310,17 @@ public enum LlmClient {
         return ExtractedConceptsResult(definitions: defs, relations: rels)
     }
 
+    private static func normalizeImageDataURI(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("data:image/") {
+            return trimmed
+        }
+        let clean = trimmed
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        return "data:image/png;base64,\(clean)"
+    }
+
     private static func streamCompletion(
         baseUrl: String,
         apiKey: String,
@@ -265,7 +337,7 @@ public enum LlmClient {
             "stream": true,
             "messages": messages,
         ]
-        if ["low", "medium", "high"].contains(reasoningEffort) {
+        if ["low", "medium", "high", "xhigh"].contains(reasoningEffort) {
             payload["reasoning_effort"] = reasoningEffort
         }
 
